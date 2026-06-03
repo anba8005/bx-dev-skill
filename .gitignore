@@ -1,0 +1,9 @@
+.bx-dev/
+/scripts/
+/task_plan.md
+/findings.md
+/progress.md
+*.bak.*
+.DS_Store
+__pycache__/
+*.pyc
