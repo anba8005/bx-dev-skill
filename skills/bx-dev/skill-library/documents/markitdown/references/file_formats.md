@@ -182,7 +182,7 @@ pip install 'markitdown[all]'  # Includes image support
 
 **Output Without AI**:
 ```markdown
-![Image](image.jpg)
+Image: image.jpg
 
 **EXIF Data**:
 - Camera: Canon EOS 5D
@@ -539,4 +539,3 @@ result = md.convert("file_without_extension", file_extension=".pdf")
 with open("file", "rb") as f:
     result = md.convert_stream(f, file_extension=".pdf")
 ```
-
