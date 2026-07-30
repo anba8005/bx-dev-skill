@@ -53,11 +53,16 @@ Supported flags:
 - `$bx-dev <topic> --careful` — add a QA phase after implementation and review.
   For web UI work, start your dev server yourself and provide its URL when the
   skill asks, or later with `set dev-server <url>`.
-- `$bx-dev <topic> --solo` — run without subagents; useful for small changes.
-  Solo mode still uses the session branch and creates its commit on `push`.
+- `$bx-dev <topic> --solo --no-plan-approve` — run without subagents; useful
+  for small changes. Solo mode skips SCOUT, so it requires `--no-plan-approve`;
+  it still uses the session branch and creates its commit on `push`.
 - `$bx-dev <topic> --no-review` — skip review in team mode.
-- `$bx-dev <topic> --plan-approve` — ask for your approval after the scout plan
-  before implementation starts.
+- `$bx-dev <topic>` — asks for your approval after the scout plan before
+  implementation starts (the default team workflow).
+- `$bx-dev <topic> --no-plan-approve` — skip the approval pause and immediately
+  implement after scouting (the former default behavior).
+- `$bx-dev <topic> --plan-approve` — accepted as a deprecated no-op for backward
+  compatibility; plan approval is already the default.
 - `$bx-dev <topic> --no-sop` — use a regular PR merge instead of the default
   squash merge on `push`.
 - `$bx-dev <topic> --sop` — accepted for backward compatibility only; squash is
@@ -105,8 +110,8 @@ skills/bx-dev/skill-library/           Internal reusable support skills
 
 ## Requirements
 
-- Codex runtime with subagent tools available for team mode. `--solo` can be
-  used without subagents.
+- Codex runtime with subagent tools available for team mode. `--solo
+  --no-plan-approve` can be used without subagents.
 - `git`
 - `jq`
 - A git repository with `origin` and `main`

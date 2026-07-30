@@ -85,7 +85,7 @@ State JSON shape:
     "solo": false,
     "careful": false,
     "no_review": false,
-    "plan_approve": false,
+    "plan_approve": true,
     "squash_on_push": true
   },
   "dev_server_url": "",
@@ -200,7 +200,8 @@ Parse from `$ARGUMENTS`:
 | `--solo` | No team, no agents. Lead works directly. Old bx:dev behavior. |
 | `--careful` | Adds QA phase after review passes. |
 | `--no-review` | Skip reviewers entirely for the whole session. |
-| `--plan-approve` | Dev waits for user OK before coding (default: show plan, proceed immediately). |
+| `--no-plan-approve` | Skip the default approval pause and immediately implement after SCOUT. |
+| `--plan-approve` | DEPRECATED no-op. Plan approval is now the default; this flag is accepted for backward compatibility and changes nothing. |
 | `--sop` | DEPRECATED no-op. Squash-on-push is now the default; this flag is accepted for backward compatibility and silently ignored. Use `--no-sop` to opt out. |
 | `--no-sop` | Disable default squash. Push uses `--merge` (preserves all per-task commits in `dev` log) instead of `--squash`. |
 
@@ -349,13 +350,14 @@ Extract from `$ARGUMENTS`:
 --solo           -> flags.solo = true, mode = "solo"
 --careful        -> flags.careful = true
 --no-review      -> flags.no_review = true
---plan-approve   -> flags.plan_approve = true
+--no-plan-approve -> flags.plan_approve = false
+--plan-approve   -> (no-op, DEPRECATED — plan approval is now the default; accepted for backward compatibility and silently ignored)
 --sop            -> (no-op, DEPRECATED — squash is now the default; accepted for backward compatibility, silently ignored)
 --no-sop         -> flags.squash_on_push = false   # disable default squash; use regular merge commit on push (preserves per-task commits in dev log)
 ```
-Default: `solo=false`, `careful=false`, `no_review=false`, `plan_approve=false`, `squash_on_push=true` (squash is the default; `--no-sop` opts out). `mode = "team"`.
+Default: `solo=false`, `careful=false`, `no_review=false`, `plan_approve=true`, `squash_on_push=true` (plan approval and squash are the defaults; `--no-plan-approve` and `--no-sop` opt out). `mode = "team"`.
 
-**Unknown flag handling**: any token starting with `--` that is NOT in the list above → **STOP, surface to user**: `"Unknown flag: '{flag}'. Recognized flags: --solo, --careful, --no-review, --plan-approve, --sop (deprecated no-op), --no-sop. Did you mean one of these? Drop or correct the flag and re-run."`. Do NOT guess. Do NOT proceed with default behavior. Do NOT alias.
+**Unknown flag handling**: any token starting with `--` that is NOT in the list above → **STOP, surface to user**: `"Unknown flag: '{flag}'. Recognized flags: --solo, --careful, --no-review, --no-plan-approve, --plan-approve (deprecated no-op), --sop (deprecated no-op), --no-sop. Did you mean one of these? Drop or correct the flag and re-run."`. Do NOT guess. Do NOT proceed with default behavior. Do NOT alias.
 
 **Flag echo (MANDATORY)**: immediately after parsing, BEFORE creating team or spawning Dev, Lead MUST echo the resolved flag set to user in one line:
 
@@ -366,9 +368,10 @@ This makes silent flag-misinterpretation impossible — user sees what Lead unde
 **Flag compatibility (explicit):**
 - `--solo` forces `mode = "solo"`. Solo has no agents, no SCOUT, no review — so flags that presuppose those CANNOT coexist:
   - `--solo` + `--careful` -> **ERROR, STOP**: `"--solo and --careful are incompatible: --solo has no agents, --careful needs a QA agent. Drop one flag and re-run."`
-  - `--solo` + `--plan-approve` -> **ERROR, STOP**: `"--solo and --plan-approve are incompatible: --plan-approve waits for your OK on a Scout Report, but --solo skips SCOUT entirely. Drop one flag and re-run."`
+  - `--solo` + `plan_approve=true` (the default, including deprecated `--plan-approve`) -> **ERROR, STOP**: `"--solo is incompatible with default plan approval: --solo skips SCOUT. Use --no-plan-approve with --solo, or remove --solo and use team mode."`
   - `--solo` + `--no-review` -> **INFO, proceed**: `"--no-review is redundant with --solo (solo already skips review). Continuing."` (keep `flags.no_review=true` for state completeness)
 - `--sop` is DEPRECATED and now a no-op — squash is the default for push. Passing `--sop` is accepted (no error) but changes nothing; Lead may optionally print `"--sop is deprecated: squash-on-push is now the default. Ignoring."`. Use `--no-sop` to opt out of the default squash.
+- `--plan-approve` is DEPRECATED and now a no-op — plan approval is the default. Passing it is accepted (no error) but changes nothing; Lead may optionally print `"--plan-approve is deprecated: plan approval is now the default. Ignoring."`. Use `--no-plan-approve` to opt out of the default approval pause.
 - `--no-sop` is compatible with every other flag (including `--solo`). It only affects Push Step 5 (PR merge strategy): when set, Push uses `--merge` instead of `--squash`. It does NOT affect review, QA, or any other phase.
 
 Rationale: silent flag-dropping or silent flag-inference leaves users confused when a promised agent (QA, reviewers, user-approval gate) never appears, OR a promised flag (squash) is silently swapped for an unrelated one (skip-review). Prefer a clear error / mandatory echo at Phase 0 over a mysterious missing/extra behavior mid-session.
@@ -479,12 +482,16 @@ jq '.waiting_for = "" | .teammates.dev = null | .codex_agents.dev.status = "clos
 
 ### Step 4: Lead handles Scout Report
 
-**If `--plan-approve`:**
-Show plan to user only after the `SCOUT_ONLY` Dev final response has been persisted and the scout agent has been closed.
+**If `flags.plan_approve == true` (default):**
+Show plan to user only after the `SCOUT_ONLY` Dev final response has been persisted and the scout agent has been closed. Build the absolute report path from the current working directory and session id, then include the current Scout Report plus the clickable Markdown link:
+```bash
+report_path="$(pwd)/.bx-dev/<session-id>/brief.md"
+```
+`[Open Scout Report](${report_path})`
 - User says OK/go/proceed -> spawn a fresh Dev in `MODE: IMPLEMENT` with the approved Scout Report and original task included, using the Dev spawn lifecycle transaction. Go back to Step 3.
 - User says "no, do it differently" / provides corrections -> spawn a fresh Dev in `MODE: SCOUT_ONLY` with the corrections included, using the Dev spawn lifecycle transaction. Go back to Step 3.
 
-**Default (no `--plan-approve`):**
+**If `flags.plan_approve == false` (`--no-plan-approve`):**
 There is no second message to Dev. The same `MODE: IMPLEMENT` spawn already performed SCOUT, implemented, verified, returned final response, and was closed.
 
 If user intervenes before Dev finishes ("wait, do it differently") -> send
