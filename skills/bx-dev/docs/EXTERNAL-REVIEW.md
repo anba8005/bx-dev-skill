@@ -277,9 +277,10 @@ digests, verification, and conventional commit metadata. This is also a
 loop for the matching run/request/batch `COMMIT_RESULT`.
 
 Both roles compute digests with `../scripts/external_review_digest.py`. The
-worktree digest canonically hashes every exact path, Git mode, and content;
-untracked new files and tracked deletions are first-class records. The worker
-requires an empty index and sends the worktree digest as both
+worktree digest canonically hashes every exact path, the mode Git will stage,
+and the filtered Git blob object id; untracked new files and tracked deletions
+are first-class records. The worker requires an empty index and sends the
+worktree digest as both
 `worktree_digest` and the expected post-stage `staged_digest`. Lead verifies
 the parent, clean index, exact paths, and worktree digest, stages only those
 paths, recomputes the worktree digest, then computes the index digest. Both
@@ -288,10 +289,12 @@ requested set exactly. On mismatch, Lead unstages only those paths, returns a
 failed result, and creates no commit. This catches an approved untracked file
 whose path, mode, or content changes between worker verification and staging.
 
-After a valid handshake Lead creates one new commit without `--amend` and
-returns `COMMIT_RESULT`. The worker validates Git and re-reviews the new HEAD.
-A no-op, failed verification, or invalid handshake creates no commit and no
-next turn.
+After a valid handshake Lead creates one new commit without `--amend`.
+Before returning `COMMIT_RESULT`, Lead atomically advances
+`external_review_run.reviewed_head` and `current_task.head_sha` to that commit
+and appends its SHA exactly once to both remediation-commit lists. The worker
+then validates Git and re-reviews the new HEAD. A no-op, failed verification,
+or invalid handshake creates no commit and no next turn.
 
 Pause request ids are persisted before their messages are sent. Exact duplicate
 Lead replies are idempotent. Stale, mismatched, or conflicting replies do not

@@ -501,7 +501,7 @@ Previous tasks this session:
 ```
 
 Before spawning, require no unresolved `external_review_run`, record
-`task_base_sha=$(git rev-parse HEAD)`, the verbatim request, task number, and
+`base_sha=$(git rev-parse HEAD)`, the verbatim request, task number, and
 status `implementing` in `current_task`. This immutable base is the lower bound
 for any later external review. A run in running, paused, failed, or uncertain
 state blocks a new task until the user explicitly resumes, retries, skips, or
@@ -941,10 +941,15 @@ resumes the same worker only through another `send_message`. Only `COMPLETE`,
   request exactly. This canonical digest includes untracked file path,
   content, and Git mode. On mismatch, unstage only the requested paths and
   return a failed result. Otherwise create exactly one new conventional
-  `fix(dev): ...` commit; never amend. Return matching `COMMIT_RESULT` with
-  run/request/batch id and parent/commit/tree SHAs via `send_message` to the
-  recorded `codex_agents.external_reviewer.task_name`, then keep waiting on it.
-  Never guess or duplicate a commit.
+  `fix(dev): ...` commit; never amend. Before returning its result, atomically
+  set `external_review_run.reviewed_head` and `current_task.head_sha` to the
+  new commit SHA and append that SHA exactly once to both
+  `external_review_run.remediation_commits` and
+  `current_task.remediation_commits`. Only after that state update succeeds,
+  return matching `COMMIT_RESULT` with run/request/batch id and
+  parent/commit/tree SHAs via `send_message` to the recorded
+  `codex_agents.external_reviewer.task_name`, then keep waiting on it. Never
+  guess or duplicate a commit.
 - `COMPLETE`: require the clean committed `HEAD` to equal
   `external_review_run.reviewed_head`; persist the compact envelope, call
   `close_agent`, and mark the role closed. Atomically promote `current_task` to

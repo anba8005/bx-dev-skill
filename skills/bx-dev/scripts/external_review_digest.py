@@ -62,7 +62,27 @@ def _tracked_in_head(root: Path, path: str) -> bool:
     return completed.returncode == 0
 
 
-def _worktree_entry(root: Path, path: str) -> tuple[str, bytes]:
+def _core_file_mode(root: Path) -> bool:
+    completed = subprocess.run(
+        ("git", "config", "--bool", "--get", "core.fileMode"),
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode == 1 and not completed.stderr:
+        return True
+    if completed.returncode:
+        message = completed.stderr.decode("utf-8", "replace").strip()
+        raise DigestError(message or "cannot read core.fileMode")
+    return completed.stdout.strip() != b"false"
+
+
+def _worktree_entry(
+    root: Path,
+    path: str,
+    index_entry: tuple[str, bytes] | None,
+    core_file_mode: bool,
+) -> tuple[str, bytes]:
     absolute = root / path
     try:
         metadata = absolute.lstat()
@@ -73,11 +93,27 @@ def _worktree_entry(root: Path, path: str) -> tuple[str, bytes]:
 
     if stat.S_ISLNK(metadata.st_mode):
         target = os.readlink(os.fsencode(absolute))
-        return "120000", target
+        object_id = _git(root, "hash-object", "--stdin", input_bytes=target).strip()
+        return "120000", object_id
     if not stat.S_ISREG(metadata.st_mode):
         raise DigestError(f"path is not a regular file or symlink: {path}")
-    mode = "100755" if metadata.st_mode & 0o111 else "100644"
-    return mode, absolute.read_bytes()
+    if not core_file_mode:
+        mode = (
+            index_entry[0]
+            if index_entry is not None
+            and index_entry[0] in {"100644", "100755"}
+            else "100644"
+        )
+    else:
+        mode = "100755" if metadata.st_mode & 0o111 else "100644"
+    object_id = _git(
+        root,
+        "hash-object",
+        f"--path={path}",
+        "--",
+        path,
+    ).strip()
+    return mode, object_id
 
 
 def _index_entries(root: Path, paths: list[str]) -> dict[str, tuple[str, bytes]]:
@@ -93,7 +129,7 @@ def _index_entries(root: Path, paths: list[str]) -> dict[str, tuple[str, bytes]]
         path = os.fsdecode(raw_path)
         if path in entries:
             raise DigestError(f"duplicate index entry: {path}")
-        entries[path] = (mode, _git(root, "cat-file", "blob", object_id))
+        entries[path] = (mode, object_id.encode("ascii"))
     return entries
 
 
@@ -107,12 +143,18 @@ def paths_digest(root: Path, paths: list[str], source: str) -> str:
     if source not in {"worktree", "index"}:
         raise DigestError(f"unsupported source: {source}")
 
-    index = _index_entries(root, paths) if source == "index" else {}
+    index = _index_entries(root, paths)
+    core_file_mode = _core_file_mode(root) if source == "worktree" else True
     digest = hashlib.sha256()
-    digest.update(b"bx-dev-external-review-paths-v1\0")
+    digest.update(b"bx-dev-external-review-paths-v2\0")
     for path in paths:
         if source == "worktree":
-            mode, content = _worktree_entry(root, path)
+            mode, content = _worktree_entry(
+                root,
+                path,
+                index.get(path),
+                core_file_mode,
+            )
         elif path in index:
             mode, content = index[path]
         elif _tracked_in_head(root, path):

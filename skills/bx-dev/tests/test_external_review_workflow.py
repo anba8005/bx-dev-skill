@@ -433,6 +433,93 @@ class WorkflowContractTests(unittest.TestCase):
             subprocess.run(("git", "add", approved.name), cwd=root, check=True)
             self.assertEqual(verified, digest("index"))
 
+    def test_digest_matches_git_eol_and_file_mode_normalization(self):
+        script = SKILL / "scripts" / "external_review_digest.py"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(("git", "init", "-q"), cwd=root, check=True)
+            subprocess.run(
+                ("git", "config", "user.email", "t@example.test"),
+                cwd=root,
+                check=True,
+            )
+            subprocess.run(
+                ("git", "config", "user.name", "T"), cwd=root, check=True
+            )
+            (root / ".gitattributes").write_text("* text=auto\n")
+            tracked = root / "tracked.sh"
+            tracked.write_bytes(b"#!/bin/sh\necho base\n")
+            tracked.chmod(0o755)
+            subprocess.run(
+                ("git", "add", ".gitattributes", tracked.name),
+                cwd=root,
+                check=True,
+            )
+            subprocess.run(("git", "commit", "-qm", "base"), cwd=root, check=True)
+            subprocess.run(
+                ("git", "config", "core.fileMode", "false"),
+                cwd=root,
+                check=True,
+            )
+
+            tracked.write_bytes(b"#!/bin/sh\r\necho fixed\r\n")
+            tracked.chmod(0o644)
+
+            def digest(source: str, path: str = tracked.name) -> str:
+                completed = subprocess.run(
+                    (
+                        sys.executable,
+                        str(script),
+                        "--repo",
+                        str(root),
+                        "--source",
+                        source,
+                        "--path",
+                        path,
+                    ),
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                return json.loads(completed.stdout)["digest"]
+
+            verified = digest("worktree")
+            subprocess.run(("git", "add", tracked.name), cwd=root, check=True)
+            self.assertEqual(verified, digest("worktree"))
+            self.assertEqual(verified, digest("index"))
+
+            new_file = root / "new.sh"
+            new_file.write_bytes(b"#!/bin/sh\r\necho new\r\n")
+            new_file.chmod(0o755)
+            new_verified = digest("worktree", new_file.name)
+            subprocess.run(("git", "add", new_file.name), cwd=root, check=True)
+            staged = subprocess.run(
+                ("git", "ls-files", "--stage", "--", new_file.name),
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout
+            self.assertTrue(staged.startswith("100644 "))
+            self.assertEqual(new_verified, digest("worktree", new_file.name))
+            self.assertEqual(new_verified, digest("index", new_file.name))
+
+    def test_commit_result_advances_review_head_and_remediation_lists(self):
+        for text in (
+            "`external_review_run.reviewed_head` and `current_task.head_sha`",
+            "`external_review_run.remediation_commits` and",
+            "`current_task.remediation_commits`",
+            "append that SHA exactly once",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, self.skill)
+
+    def test_task_entry_records_the_consumed_base_sha_key(self):
+        task_entry = self.skill[self.skill.index("## Task Loop") :]
+        task_entry = task_entry[: task_entry.index("### Step 2: Spawn Dev")]
+        self.assertIn("`base_sha=$(git rev-parse HEAD)`", task_entry)
+        self.assertNotIn("`task_base_sha=$(git rev-parse HEAD)`", task_entry)
+
     def test_defaults_have_exact_supported_agents(self):
         defaults = json.loads(
             (SKILL / "config" / "external-review-defaults.json").read_text()
