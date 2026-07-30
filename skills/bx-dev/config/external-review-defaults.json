@@ -1,0 +1,21 @@
+{
+  "default_agent": "codex",
+  "agents": {
+    "claude": {
+      "model": "opus",
+      "effort": "medium"
+    },
+    "codex": {
+      "model": "gpt-5.6-sol",
+      "effort": "medium"
+    },
+    "kimi": {
+      "model": "kimi-code/k3-256k",
+      "effort": "high"
+    },
+    "opencode": {
+      "model": "opencode-go/glm-5.2",
+      "effort": "max"
+    }
+  }
+}
