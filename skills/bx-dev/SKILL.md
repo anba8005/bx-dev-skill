@@ -12,7 +12,7 @@ public instructions use **natural-language Codex subagent spawns**. Most bx-dev
 teammates are single-shot: Lead spawns a role with a full brief, waits for one
 final response, consumes the report, then calls `close_agent` for that agent id.
 If a subagent is still live/running before its final response, Lead may use
-`send_input` for a correction. If the subagent is completed, closed, missing, or
+`send_message` for a correction. If the subagent is completed, closed, missing, or
 stale, Lead must spawn a fresh role with the full relevant context. The
 authoritative runtime contract is
 `docs/CODEX-ORCHESTRATION.md`.
@@ -28,13 +28,19 @@ Runtime mapping:
 | Legacy term in this file | Codex action |
 |---|---|
 | `Task(... team_name=..., prompt=...)` / `TeamCreate` | Spawn a fresh subagent via natural language: "Spawn the <name> subagent with the following input: ...". |
-| `SendMessage(recipient=teammate, content=...)` | If that exact Codex agent is still live/running, use `send_input` with `<content>`. If it has completed, is closed, or no live id exists, spawn a fresh subagent of that role with updated full context including `<content>`. |
+| `SendMessage(recipient=teammate, content=...)` | If that exact Codex agent is still live/running, use `send_message` with `<content>`. If it has completed, is closed, or no live id exists, spawn a fresh subagent of that role with updated full context including `<content>`. |
 | Wait for SendMessage / `WaitNextSendMessage` | `wait_agent` against the spawned worker id recorded in `codex_agents`. |
 | `TaskList` / `TaskUpdate` | Use the `/plan` slash command (or skip — Codex tracks state itself). |
 | shutdown / `shutdown_request` / `TeamDelete` | `close_agent(target=<agent_id>)`, then clear `state.teammates.{role}` and mark `state.codex_agents.{role}.status = "closed"`. |
 
 Keep `teammates` as logical role labels if existing state uses it, but store
 real Codex ids under `codex_agents.{role}.agent_id`.
+
+The only persistent role is the optional, task-scoped `external_reviewer`.
+It remains live across approval and commit pauses and is closed only after a
+compact terminal envelope. Its exception and nested fresh-Dev contract are
+defined in `docs/EXTERNAL-REVIEW.md` and
+`templates/agents/bx-dev-external-reviewer.md`.
 
 You are **Lead**. Orchestrator. In team mode, you do NOT implement code,
 perform semantic code review, or conduct acceptance QA. You MAY run
@@ -68,7 +74,9 @@ State JSON shape:
     "security_reviewer": null,
     "compliance_reviewer": null,
     "qa": null,
-    "merger": null
+    "merger": null,
+    "external_reviewer": null,
+    "external_review_dev": null
   },
   "codex_agents": {
     "dev": {
@@ -86,8 +94,18 @@ State JSON shape:
     "careful": false,
     "no_review": false,
     "plan_approve": true,
-    "squash_on_push": true
+    "squash_on_push": true,
+    "external_review": false,
+    "external_auto_approve": false
   },
+  "external_review_config": {
+    "agent": "codex",
+    "model": "gpt-5.6-sol",
+    "effort": "medium"
+  },
+  "current_task": null,
+  "last_task": null,
+  "external_review_run": null,
   "dev_server_url": "",
   "completed_tasks": []
 }
@@ -117,17 +135,22 @@ Reviewer, Compliance Reviewer, and QA prompts are inline in this file. Merger
 uses the bundled `templates/agents/bx-dev-merger.md` template. Most follow-up
 work happens by spawning a fresh role with the new full context. The only
 exception is a live/running agent that has not produced a final response yet;
-Lead may send that agent a correction via `send_input`.
+Lead may send that agent a correction via `send_message`.
 
 **Lead does NOT do:** write code, semantic review, code-quality assessment, or
 acceptance QA. Lead may run deterministic gates and git/runtime probes to route
 the workflow, but teammate judgement remains with subagents.
 
-Exception: `--solo` mode — Lead does everything directly.
+Exceptions:
+- `--solo` mode — Lead does everything directly.
+- Optional external review uses one persistent `external_reviewer` for one
+  task/run. It owns all detailed external-review work and spawns a fresh nested
+  Dev for every remediation batch. Lead sees only compact envelopes and alone
+  creates the requested remediation commits.
 
 ## Rules
 
-1. **Single-shot subagents only (when not --solo).** Every teammate is a fresh spawn via natural language ("Spawn the <name> subagent with the following input: ..."). There is no team registration, no `team_name`, no long-running session.
+1. **Single-shot subagents only (when not --solo).** Every teammate is a fresh spawn via natural language ("Spawn the <name> subagent with the following input: ..."). There is no team registration or `team_name`. The sole exception is the task-scoped persistent `external_reviewer` defined in `docs/EXTERNAL-REVIEW.md`; every Dev it spawns remains fresh and single-shot.
 2. **Lead does not implement or judge teammate work.** Lead may do file reads,
    subagent orchestration (natural-language spawn), git status/log/add/commit/push,
    deterministic test/lint/build/smoke gates, branch/PR probes, and shell
@@ -142,12 +165,15 @@ Exception: `--solo` mode — Lead does everything directly.
    ```bash
    jq '.waiting_for = "<role>"' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
    ```
-   Where `<role>` is `"dev"`, `"reviewers"`, `"qa"`, `"merger"` (waiting on Merger subagent during Push Step 5 or Step 6 — team mode only), `"exit-finalize"` (waiting on Dev's finalize file/report pass in Exit Step 2), or `"exit-kill"` (waiting on Dev's background-kill report in Exit Step 4). Clear it with `""` when the spawn result arrives.
+   Where `<role>` is `"dev"`, `"reviewers"`, `"qa"`, `"merger"` (waiting on Merger subagent during Push Step 5 or Step 6 — team mode only), `"external_reviewer"`, `"external_review_user"`, `"external_review_commit"`, `"exit-finalize"` (waiting on Dev's finalize file/report pass in Exit Step 2), or `"exit-kill"` (waiting on Dev's background-kill report in Exit Step 4). Clear it with `""` when the role reaches its routing point.
 
 9. **Close every subagent after final response.** This applies to Dev, QA,
    reviewers, Merger, and any exit/finalize helper. The sequence is always:
    consume final response → persist report/state → `close_agent(target=<agent_id>)`
    → set `codex_agents.<role>.status = "closed"` → clear `teammates.<role>`.
+   An `external_reviewer` pause envelope is not terminal: keep that exact agent
+   live and deliver only a matching `USER_RESPONSE` or `COMMIT_RESULT`. Close it
+   immediately after `COMPLETE`, `FAILED`, or `CANCELLED`.
 
 10. **Spawn lifecycle transaction.** Every spawn step for Dev, reviewers, QA,
     Merger, and helper roles MUST follow this transaction before any wait:
@@ -204,6 +230,11 @@ Parse from `$ARGUMENTS`:
 | `--plan-approve` | DEPRECATED no-op. Plan approval is now the default; this flag is accepted for backward compatibility and changes nothing. |
 | `--sop` | DEPRECATED no-op. Squash-on-push is now the default; this flag is accepted for backward compatibility and silently ignored. Use `--no-sop` to opt out. |
 | `--no-sop` | Disable default squash. Push uses `--merge` (preserves all per-task commits in `dev` log) instead of `--squash`. |
+| `--external-review` | Run a project-owned external CLI review after each normal task commit and initial QA. Team mode only. |
+| `--agent NAME` | External CLI: `claude`, `codex`, `kimi`, or `opencode`. Requires `--external-review`. |
+| `--model MODEL` | External provider model override. Requires `--external-review`. |
+| `--effort LEVEL` | External provider effort override. Requires `--external-review`. |
+| `--auto-approve` | Auto-apply independently verified `fix` findings with a pause before automatic turn 11. Requires `--external-review`. |
 
 ## Public Spawn Syntax
 
@@ -229,6 +260,8 @@ and keep `state.teammates.<role>` as the human-readable logical role label.
 | Security Reviewer | High-capability security reviewer | When diff touches auth/input/db/secrets patterns |
 | Compliance Reviewer | Fast rules reviewer | When project has AGENTS.md (or legacy CLAUDE.md) with substantive rules |
 | QA | High-capability acceptance tester | Only with `--careful` flag |
+| External Reviewer | Persistent high-capability worker | Optional, after task commit and initial QA |
+| External Review Dev | High-capability coding worker | Fresh for every approved external-remediation batch |
 
 ## Commit Convention
 
@@ -354,14 +387,27 @@ Extract from `$ARGUMENTS`:
 --plan-approve   -> (no-op, DEPRECATED — plan approval is now the default; accepted for backward compatibility and silently ignored)
 --sop            -> (no-op, DEPRECATED — squash is now the default; accepted for backward compatibility, silently ignored)
 --no-sop         -> flags.squash_on_push = false   # disable default squash; use regular merge commit on push (preserves per-task commits in dev log)
+--external-review -> flags.external_review = true
+--agent NAME      -> external_review_config.agent (claude|codex|kimi|opencode)
+--model MODEL     -> external_review_config.model
+--effort LEVEL    -> external_review_config.effort
+--auto-approve    -> flags.external_auto_approve = true
 ```
-Default: `solo=false`, `careful=false`, `no_review=false`, `plan_approve=true`, `squash_on_push=true` (plan approval and squash are the defaults; `--no-plan-approve` and `--no-sop` opt out). `mode = "team"`.
+Defaults: `solo=false`, `careful=false`, `no_review=false`,
+`plan_approve=true`, `squash_on_push=true`, `external_review=false`,
+`external_auto_approve=false`, and `mode="team"`. Resolve omitted external
+selectors from `config/external-review-defaults.json` only after validation.
+Do not invoke a provider during session entry.
 
-**Unknown flag handling**: any token starting with `--` that is NOT in the list above → **STOP, surface to user**: `"Unknown flag: '{flag}'. Recognized flags: --solo, --careful, --no-review, --no-plan-approve, --plan-approve (deprecated no-op), --sop (deprecated no-op), --no-sop. Did you mean one of these? Drop or correct the flag and re-run."`. Do NOT guess. Do NOT proceed with default behavior. Do NOT alias.
+**Strict option handling:** reject unknown or duplicate options and missing
+values. `--agent`, `--model`, `--effort`, or `--auto-approve` without
+`--external-review` is an error and must not silently enable review. Agent must
+be one of the four listed values. Model/effort use the adapter's bounded safe
+selector grammar; Kimi effort is only `low|medium|high|xhigh|max`.
 
 **Flag echo (MANDATORY)**: immediately after parsing, BEFORE creating team or spawning Dev, Lead MUST echo the resolved flag set to user in one line:
 
-> `Flags resolved: solo={true|false}, careful={true|false}, no_review={true|false}, plan_approve={true|false}, squash_on_push={true|false}, mode="{team|solo}".`
+> `Flags resolved: solo={true|false}, careful={true|false}, no_review={true|false}, plan_approve={true|false}, squash_on_push={true|false}, external_review={true|false}, external_agent="{agent}", external_model="{model}", external_effort="{effort}", external_auto_approve={true|false}, mode="{team|solo}".`
 
 This makes silent flag-misinterpretation impossible — user sees what Lead understood and can stop the session if wrong before any work happens.
 
@@ -370,6 +416,9 @@ This makes silent flag-misinterpretation impossible — user sees what Lead unde
   - `--solo` + `--careful` -> **ERROR, STOP**: `"--solo and --careful are incompatible: --solo has no agents, --careful needs a QA agent. Drop one flag and re-run."`
   - `--solo` + `plan_approve=true` (the default, including deprecated `--plan-approve`) -> **ERROR, STOP**: `"--solo is incompatible with default plan approval: --solo skips SCOUT. Use --no-plan-approve with --solo, or remove --solo and use team mode."`
   - `--solo` + `--no-review` -> **INFO, proceed**: `"--no-review is redundant with --solo (solo already skips review). Continuing."` (keep `flags.no_review=true` for state completeness)
+  - `--solo` + `--external-review`, any external selector, or
+    `--auto-approve` -> **ERROR, STOP**: external review requires a persistent
+    reviewer and remediation Dev agents and is unsupported in solo mode.
 - `--sop` is DEPRECATED and now a no-op — squash is the default for push. Passing `--sop` is accepted (no error) but changes nothing; Lead may optionally print `"--sop is deprecated: squash-on-push is now the default. Ignoring."`. Use `--no-sop` to opt out of the default squash.
 - `--plan-approve` is DEPRECATED and now a no-op — plan approval is the default. Passing it is accepted (no error) but changes nothing; Lead may optionally print `"--plan-approve is deprecated: plan approval is now the default. Ignoring."`. Use `--no-plan-approve` to opt out of the default approval pause.
 - `--no-sop` is compatible with every other flag (including `--solo`). It only affects Push Step 5 (PR merge strategy): when set, Push uses `--merge` instead of `--squash`. It does NOT affect review, QA, or any other phase.
@@ -408,12 +457,16 @@ cat > ".bx-dev/${SESSION_ID}/state.json" <<EOF
   "topic": "${topic}",
   "team_name": "bx-dev-${project}",
   "mode": "${mode}",
-  "teammates": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null},
-  "codex_agents": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null},
+  "teammates": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null},
+  "codex_agents": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null},
   "waiting_for": "",
   "task_count": 0,
   "push_count": 0,
-  "flags": {"solo": ${solo}, "careful": ${careful}, "no_review": ${no_review}, "plan_approve": ${plan_approve}, "squash_on_push": ${squash_on_push:-true}},
+  "flags": {"solo": ${solo}, "careful": ${careful}, "no_review": ${no_review}, "plan_approve": ${plan_approve}, "squash_on_push": ${squash_on_push:-true}, "external_review": ${external_review:-false}, "external_auto_approve": ${external_auto_approve:-false}},
+  "external_review_config": {"agent": "${external_agent}", "model": "${external_model}", "effort": "${external_effort}"},
+  "current_task": null,
+  "last_task": null,
+  "external_review_run": null,
   "dev_server_url": "${dev_server_url:-}",
   "completed_tasks": []
 }
@@ -446,6 +499,13 @@ Branch: {session_branch}
 Previous tasks this session:
 {for each completed task: "- {description} (files: {file list})"}
 ```
+
+Before spawning, require no unresolved `external_review_run`, record
+`base_sha=$(git rev-parse HEAD)`, the verbatim request, task number, and
+status `implementing` in `current_task`. This immutable base is the lower bound
+for any later external review. A run in running, paused, failed, or uncertain
+state blocks a new task until the user explicitly resumes, retries, skips, or
+cancels it according to `docs/EXTERNAL-REVIEW.md`.
 
 ### Step 2: Spawn Dev
 
@@ -701,7 +761,7 @@ jq --arg desc "<description>" '.task_count += 1 | .completed_tasks += [$desc]' .
 
 ### Step 10: QA (--careful only)
 
-If `--careful` flag is NOT set -> skip to Step 11.
+If `--careful` flag is NOT set -> record QA as `not_run` and skip to Step 10.5.
 
 Before spawning, read `dev_server_url` from state:
 ```bash
@@ -734,7 +794,7 @@ jq '.waiting_for = "" | .teammates.qa = null | .codex_agents.qa.status = "closed
   mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
 ```
 
-**QA passed:** proceed to Step 11.
+**QA passed:** proceed to Step 10.5.
 
 **QA failed:** Spawn fresh Dev in `MODE: IMPLEMENT` with input:
 "QA found issues: {QA's report}. Fix these."
@@ -750,9 +810,184 @@ git commit --amend --no-edit
 Spawn fresh QA with the same QA lifecycle transaction. Re-test. Max 2 QA
 rounds. After 2 -> show failures to user, ask "Proceed anyway?"
 
+### Step 10.5: Optional external review
+
+Read `docs/EXTERNAL-REVIEW.md` completely before this step. Persist the final
+normal task commit/HEAD in both `current_task.normal_head_sha` (the immutable
+original normal task commit) and `current_task.head_sha` (the exact head to
+review now), plus the original task base, changed paths, Dev report, and initial
+QA outcome. These two heads are equal for the initial post-QA run. External
+review runs now when either `flags.external_review == true` or the current task
+was scheduled by the `external review` command.
+
+If it is not enabled/scheduled, atomically preserve the immutable task metadata
+in `last_task`, map the final normal task commit explicitly, and only then clear
+`current_task`:
+
+```bash
+# NO_EXTERNAL_REVIEW_PROMOTION
+jq '
+  if (.current_task | type) != "object"
+     or (.current_task.head_sha | type) != "string"
+     or (.current_task.head_sha | length) == 0
+  then error("current_task.head_sha is required before task completion")
+  else
+    .last_task = (
+      .current_task
+      + {
+          "normal_head_sha": (
+            .current_task.normal_head_sha // .current_task.head_sha
+          ),
+          "final_head_sha": .current_task.head_sha,
+          "external_review_outcome": "not_run",
+          "remediation_commits": (.current_task.remediation_commits // [])
+        }
+    )
+    | .current_task = null
+  end
+' \
+  .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && \
+  mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
+```
+
+If the mapping fails, do not replace the state file or enter Step 11. This
+guarantees that a later on-demand `external review` can enforce
+`HEAD == last_task.final_head_sha`.
+
+External review is invalid in solo mode. For every external-review entry,
+recovery, and terminal gate, "review-clean worktree/index" means this exact
+command returns no output:
+
+```bash
+git status --porcelain=v1 --untracked-files=all -- \
+  . ':(exclude).bx-dev' ':(exclude).bx-dev/**'
+```
+
+The `.bx-dev/` namespace is reserved for bx-dev session state/artifacts and is
+the only exclusion. Do not modify `.gitignore`, `.git/info/exclude`, or tracked
+project files to establish this gate. Require a review-clean worktree/index and
+`HEAD == current_task.head_sha`; otherwise fail before spawning anything.
+Resolve selectors with the agent-switch rule below; do not independently
+coalesce model/effort across different CLIs:
+
+1. With no command `--agent`, start from the resolved session agent/model/effort
+   (or bundled defaults when no session configuration exists), then apply any
+   explicit command `--model`/`--effort`.
+2. With command `--agent A` equal to the inherited agent, retain that agent's
+   inherited model/effort and apply explicit command values.
+3. With command `--agent A` different from the inherited agent, start both
+   omitted selectors from A's entries in
+   `config/external-review-defaults.json`; only model/effort explicitly present
+   on this command override those A-specific defaults.
+
+Thus `external review --agent claude` can never inherit a Codex model or effort.
+Every on-demand invocation is manual unless that exact command explicitly
+supplied `--auto-approve`.
+
+Create a run id and private artifact directory, then spawn one worker named
+`bx-dev-external-reviewer` with the fully substituted
+`templates/agents/bx-dev-external-reviewer.md`, task metadata, and absolute
+paths. Include Lead's canonical Codex task name as `{lead_task}` for the
+worker-to-Lead message target. This is the one persistent task-scoped role: do
+not close or replace it at a pause.
+
+Persist before waiting:
+
+```bash
+jq --arg id "<agent_id>" --arg task_name "<canonical-task-name>" --arg run "<run-id>" \
+  '.teammates.external_reviewer = "external-reviewer-\(.task_count)"
+   | .codex_agents.external_reviewer = {"agent_id": $id, "task_name": $task_name, "role": "external_reviewer", "status": "running"}
+   | .external_review_run = {
+       "run_id": $run, "status": "running", "phase": "external_turn",
+       "trigger": "<session|command>", "task": .task_count,
+       "base_sha": .current_task.base_sha, "reviewed_head": .current_task.head_sha,
+       "agent": "<agent>", "model": "<model>", "effort": "<effort>",
+       "selector_sources": {"agent": "<command|session|bundled>", "model": "<command|inherited|bundled>", "effort": "<command|inherited|bundled>"},
+       "auto_approve": <true|false>, "iterations": 0, "automatic_turns": 0,
+       "provider_session_id": null, "request_id": null, "batch_id": null,
+       "artifact_dir": "<relative-artifact-dir>",
+       "remediation_commits": (.current_task.remediation_commits // [])
+     }
+   | .waiting_for = "external_reviewer"' \
+  .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp &&
+  mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
+```
+
+Wait for that exact id and route compact envelopes only. A pause envelope is a
+live-agent message, never the worker's final response. The worker sends it to
+Lead with `send_message`, then remains alive in its `wait_agent` mailbox loop.
+Lead's wait consumes the queued message, persists its correlation fields, and
+resumes the same worker only through another `send_message`. Only `COMPLETE`,
+`FAILED`, or `CANCELLED` arrive as the worker's terminal final response.
+
+- `AWAITING_USER`: persist only compact items/request id, set
+  `external_review_run.status="awaiting_user"`,
+  `external_review_run.phase="approval"`, and
+  `waiting_for="external_review_user"`; show the compact question/items, and
+  relay the user's answer verbatim as
+  `{"type":"USER_RESPONSE","run_id":"<run-id>","request_id":N,"answer":"..."}`
+  via `send_message` to
+  `codex_agents.external_reviewer.task_name`. Never copy raw artifacts into
+  Lead context. Keep waiting on that same worker after delivery.
+- `COMMIT_REQUEST`: atomically set
+  `external_review_run.status="awaiting_commit"`,
+  `external_review_run.phase="commit"` and
+  `waiting_for="external_review_commit"`. Verify exact parent, allowed paths,
+  and clean index. Use `scripts/external_review_digest.py --source worktree`
+  for every exact requested path and compare it with `worktree_digest`; stage
+  only those paths, recompute the worktree digest, then compute
+  `--source index`. Both post-stage values must equal the requested
+  `worktree_digest`/`staged_digest`, and the staged path set must equal the
+  request exactly. This canonical digest includes untracked file path,
+  content, and Git mode. On mismatch, unstage only the requested paths and
+  return a failed result. Otherwise create exactly one new conventional
+  `fix(dev): ...` commit; never amend. Before returning its result, atomically
+  set `external_review_run.reviewed_head` and `current_task.head_sha` to the
+  new commit SHA and append that SHA exactly once to both
+  `external_review_run.remediation_commits` and
+  `current_task.remediation_commits`. Only after that state update succeeds,
+  return matching `COMMIT_RESULT` with run/request/batch id and
+  parent/commit/tree SHAs via `send_message` to the recorded
+  `codex_agents.external_reviewer.task_name`, then keep waiting on it. Never
+  guess or duplicate a commit.
+- `COMPLETE`: require the clean committed `HEAD` to equal
+  `external_review_run.reviewed_head`; persist the compact envelope, call
+  `close_agent`, and mark the role closed. Atomically promote `current_task` to
+  `last_task` with `last_task.final_head_sha = HEAD`, outcome, and remediation
+  commit SHAs; clear `current_task`, both external teammate slots, and
+  `waiting_for` only in that successful transition, then proceed.
+- `CANCELLED`: record `resolved_head = HEAD`, persist the compact envelope,
+  call `close_agent`, and mark the role closed. Atomically promote
+  `current_task` to `last_task` with
+  `last_task.final_head_sha = resolved_head`, outcome, and remediation commit
+  SHAs; clear `current_task`, both external teammate slots, and `waiting_for`
+  only in that successful transition, then proceed.
+- `FAILED`: persist the compact error/status (`failed` or
+  `uncertain_external_turn`), call `close_agent`, mark both external roles
+  closed, and clear `waiting_for`, but retain `current_task` exactly. Do not
+  promote it or enter Step 11. The empty waiting state is still gated by
+  `external_review_run.status`; only the explicit resolution commands below
+  can release or replace that gate.
+
+The worker alone launches `scripts/external_review.py`, assesses raw findings,
+and spawns/closes a **fresh** nested Dev for every approved batch. Lead never
+runs the adapter or performs semantic assessment. The nested Dev edits/tests
+but never commits; Lead creates the one remediation commit after the worker's
+verification. Do not rerun internal reviewers or QA in this loop. After every
+valid remediation commit, the same external reviewer re-reviews the original
+task base through the new HEAD.
+
+Exact `No findings.` converges. Manual approval is the default. Auto mode
+applies only independently verified `fix` findings and pauses before automatic
+turn 11. Provider/adapter/mutation/verification failures have no automatic
+retry or fallback. Durable uncertain-turn and commit recovery follows
+`docs/EXTERNAL-REVIEW.md`.
+
 ### Step 11: Task complete
 
-Close any remaining reviewer/QA agent ids with `close_agent(target=<agent_id>)` and clear their state slots.
+Close any remaining reviewer/QA agent ids with `close_agent(target=<agent_id>)`
+and clear their state slots. An external reviewer must already be terminal and
+closed; otherwise the task is still gated.
 
 Update context file:
 ```bash
@@ -767,6 +1002,138 @@ CTX
 ```
 
 Tell user: "Task done. [{N} reviewers, {M} issues found/fixed]. {task_count} tasks this session. Continue or `push`."
+
+---
+
+## External Review Command
+
+Recognize exactly:
+
+```text
+external review [--agent claude|codex|kimi|opencode]
+                [--model MODEL] [--effort LEVEL] [--auto-approve]
+external review retry [--agent claude|codex|kimi|opencode]
+                      [--model MODEL] [--effort LEVEL] [--auto-approve]
+external review skip
+external review cancel
+```
+
+Reject unknown/duplicate options and missing values. Validate selectors exactly
+as at session entry. `skip` and `cancel` accept no options or trailing tokens.
+All commands are unsupported in solo mode.
+
+The plain `external review` form rejects any unresolved run. The resolution
+forms require an `external_review_run` and use these exact status rules:
+
+- `retry` is valid only for `failed` or `uncertain_external_turn`. Require no
+  live external role, a review-clean worktree/index as defined in Step 10.5,
+  retained `current_task`, and
+  `HEAD == external_review_run.reviewed_head`. Atomically archive the old run
+  id/status under the new run's compact `previous_attempts`, create a new run
+  id with `status:"running"`, `phase:"external_turn"`,
+  `supersedes_run_id:<old-id>`, and carry forward the original task/base,
+  current HEAD, counters, and remediation commit SHAs. Omitted selectors and
+  explicit selectors resolve against the failed run with the same agent-switch
+  rule as a plain on-demand command: changing `--agent` resets each omitted
+  model/effort to the new CLI's bundled default; without an agent change,
+  omitted selectors inherit the failed run. Set `auto_approve:false` unless
+  this exact retry command includes `--auto-approve`; retry never inherits auto
+  mode from the failed run. Set `provider_session_id:null` and
+  spawn a **fresh** persistent `external_reviewer`; the worker must start a new
+  provider session and must not send the old provider session id. Record a
+  `retry_requested` event before spawning. This is the only retry path. Warn
+  that retrying an `uncertain_external_turn` may create a second billable turn,
+  and require an explicit user command—never infer or auto-run it.
+- `skip` is valid only for `failed` or `uncertain_external_turn`, after the
+  failed worker is closed. Record `status:"skipped"`,
+  `phase:"terminal"`, `resolution:"user_skip"`, and `resolved_head:HEAD`.
+  Preserve all remediation commits and do not touch uncommitted files. Promote
+  the retained `current_task` to `last_task` with
+  `external_review_outcome:"skipped"` and
+  `last_task.final_head_sha = resolved_head`, clear `current_task`, clear
+  external role slots/`waiting_for`, and continue to Step 11. Perform that
+  promotion and clear as one atomic transition. The external-review gate is
+  released; an independently dirty worktree still blocks ordinary workflow
+  operations.
+- `cancel` is valid for `running`, `awaiting_user`, `awaiting_commit`, `failed`,
+  or `uncertain_external_turn`. If the reviewer is live, first atomically set
+  `status:"cancelling"`, `phase:"cancel"`,
+  `resolution_requested:"user_cancel"`, and
+  `waiting_for:"external_reviewer"`, then send
+  `{"type":"CONTROL","action":"cancel","run_id":"<run-id>"}` through
+  `send_message` to the recorded external-reviewer task name, wait for
+  `CANCELLED`, atomically record the terminal state below, then close it. A
+  recovered `cancelling` state reconciles a late `CANCELLED` or resends
+  the same idempotent control to the recorded live worker; it never starts a
+  provider or Dev. If the failed/uncertain worker is already closed, Lead
+  records the cancellation directly. Record
+  `status:"cancelled"`, `phase:"terminal"`,
+  `resolution:"user_cancel"`, and `resolved_head:HEAD`. Preserve existing
+  remediation commits and any uncommitted files; never reset them. Promote
+  retained `current_task` to `last_task` with
+  `external_review_outcome:"cancelled"` and
+  `last_task.final_head_sha = resolved_head`, clear `current_task`, both
+  external role slots, and `waiting_for`, then continue to Step 11. Perform
+  that promotion and clear as one atomic transition. A dirty worktree remains
+  an ordinary non-review blocker.
+
+Reject `retry` after `complete`, `skipped`, or `cancelled`; reject `skip` for
+an active run; reject all resolution forms when their required retained task
+metadata or exact run id is missing. Persist every requested transition
+atomically before its spawn/message side effect and persist its terminal
+transition atomically before releasing the gate.
+
+- During a task before Step 10.5, store a schedule plus command overrides on
+  `current_task`; Step 10.5 runs it after the normal commit and initial QA.
+- Between tasks, require `last_task`, a review-clean worktree/index as defined
+  in Step 10.5, and
+  `HEAD == last_task.final_head_sha`. Reconstruct the run state with the
+  original normal commit preserved separately, the exact current review head
+  advanced to the previous terminal head, the immutable base unchanged, and
+  all existing remediation commit metadata carried forward:
+
+```bash
+# ON_DEMAND_EXTERNAL_REVIEW_RECONSTRUCTION
+jq '
+  if (.last_task | type) != "object"
+     or (.last_task.base_sha | type) != "string"
+     or (.last_task.final_head_sha | type) != "string"
+     or (.last_task.final_head_sha | length) == 0
+  then error("latest completed task with final_head_sha is required")
+  else
+    .last_task as $latest
+    | .current_task = (
+        $latest
+        + {
+            "normal_head_sha": (
+              $latest.normal_head_sha // $latest.head_sha
+            ),
+            "head_sha": $latest.final_head_sha,
+            "remediation_commits": ($latest.remediation_commits // [])
+          }
+        | del(.final_head_sha, .external_review_outcome)
+      )
+  end
+' \
+  .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && \
+  mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
+```
+
+  Then run Step 10.5 for that latest task. Its range remains the immutable
+  `current_task.base_sha..current_task.head_sha`, now base through the prior
+  final remediation head. On terminal completion promote the updated
+  `current_task` back to `last_task`, retain `normal_head_sha` and the full
+  remediation commit list, set `final_head_sha` to the newly resolved head,
+  and clear `current_task`.
+- With no current/latest task, return a nothing-to-review error.
+
+Omitted selectors follow the agent-switch rule in Step 10.5: an unchanged or
+omitted agent inherits its resolved configuration, while an explicitly changed
+agent resets omitted model/effort to that CLI's bundled defaults. Every
+on-demand form, including `external review retry`, is manual unless that exact
+command includes `--auto-approve`. It does not permanently enable external
+review or auto mode for later tasks. Read and follow
+`docs/EXTERNAL-REVIEW.md`.
 
 ---
 
@@ -798,6 +1165,11 @@ Note: this command ONLY sets the URL. It does NOT start a dev-server — that is
 ## Push Command
 
 When user says `push`, `go`, `ship`, `merge`, `push`, or similar:
+
+Before Step 1, inspect `external_review_run`. A running, user-paused,
+commit-paused, cancelling, failed, or `uncertain_external_turn` run blocks push. Ask the
+user to resume it or use the exact applicable command: `external review retry`,
+`external review skip`, or `external review cancel`; never bypass it implicitly.
 
 ### Step 1: Check changes to push
 
@@ -1070,6 +1442,10 @@ When user says `exit`, `done`, `end`, or similar.
 
 **Ordering rule:** reversible actions first (commit), then the make-or-break gate (push), then irreversible cleanup (kill background, shutdown, delete branch, rm state). If the push gate fails, STOP and leave the session fully workable — do NOT proceed to shutdown.
 
+Before Step 1, an unresolved external-review run blocks normal exit exactly as
+it blocks push/new tasks. `exit!`/`force exit` remains the only destructive
+escape hatch and must close any live external reviewer before resetting work.
+
 **Abort semantics:** any failure in Steps 2 or 3 aborts the exit. Steps 4+ are never reached. If Step 2 created a finalize commit, that commit remains on the session branch; abort does not automatically roll it back. Tell the user they can undo only that finalize commit with `git reset --soft HEAD~1` if they want the changes staged again before the next push.
 
 ### Step 1: Plan (read-only)
@@ -1202,7 +1578,7 @@ non-null Codex agent closed, then clear logical state:
 
 ```bash
 jq '.codex_agents |= with_entries(if (.value | type) == "object" then .value.status = "closed" else . end)
-    | .teammates = {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null}
+    | .teammates = {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null}
     | .waiting_for = ""
     | .lead_session_id = ""' \
   .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && \
@@ -1237,6 +1613,8 @@ Edge case: `push_count == 0` means the user never pushed anything and had nothin
 ### Step 9: Remove state files
 
 ```bash
+find .bx-dev/<session-id>/external-review -type f -delete 2>/dev/null
+find .bx-dev/<session-id>/external-review -depth -type d -empty -delete 2>/dev/null
 rm -f .bx-dev/<session-id>/state.json
 rm -f .bx-dev/<session-id>/brief.md
 rm -f .bx-dev/<session-id>/context.md
@@ -1318,7 +1696,7 @@ Also read `.bx-dev/<session-id>/context.md` if it exists — this contains the s
 
 Reset logical teammates only after reading state:
 ```bash
-jq '.teammates = {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null} | .lead_session_id = ""' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
+jq '.teammates = {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null} | .lead_session_id = ""' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
 ```
 
 ### Step 2: Check branch exists
@@ -1361,6 +1739,40 @@ it as the authoritative completion event: persist the payload, call
 step that payload implies. Do NOT re-spawn the role in that case.
 
 **Decision matrix:**
+- `waiting_for` is `external_reviewer`, `external_review_user`, or
+  `external_review_commit` — first reconcile a queued compact `send_message`
+  envelope from the recorded persistent worker. Match its `run_id`,
+  `request_id`, and, for commits, `batch_id` against durable state. If the
+  worker is still live, call `wait_agent` again or resend only the exact
+  matching saved `USER_RESPONSE`/`COMMIT_RESULT` through `send_message`; the
+  worker treats duplicates idempotently. Do not respawn it, and do not treat a
+  wait timeout as failure.
+  If `external_review_run.status == "cancelling"`, this takes precedence:
+  reconcile a late `CANCELLED` or resend the same idempotent `CONTROL/cancel`
+  to the recorded live worker. If it is unavailable, record terminal
+  cancellation directly from the durable cancel request. Never spawn a
+  recovery reviewer/provider/Dev for a cancelling run.
+  If the worker is unavailable, read
+  `.bx-dev/<session-id>/external-review/<run-id>/` as ground truth:
+  - consume a complete unused result without another provider call by spawning
+    one recovery `external_reviewer` with the same template and artifacts;
+  - `in_progress` intent without a complete result is
+    `uncertain_external_turn` and blocks without automatic retry;
+  - a lost nested Dev with a clean worktree may be respawned fresh from the
+    approved artifact; dirty partial work requires exact scope validation
+    before a fresh finish/verify Dev;
+  - reconcile a commit pause from expected parent, HEAD, tree, path digests,
+    and message. Reuse a matching existing commit and never duplicate it.
+  Explicit retry starts a new provider session and records the possible extra
+  cost; skip/cancel preserve existing remediation commits.
+- `waiting_for == ""` and `external_review_run.status` is `failed` or
+  `uncertain_external_turn` — this is a deliberate resolution gate, not a clean
+  between-task state. Require retained `current_task`, report the compact error
+  and exact commands allowed by **External Review Command**, and do not spawn,
+  call a provider, promote `current_task`, or accept a new task/push/normal
+  exit. `external review retry` creates a fresh reviewer and provider session;
+  `external review skip` or `external review cancel` records the terminal
+  resolution and restores `last_task`/clears `current_task` as specified.
 - `waiting_for == "dev"` + `dirty` is empty + `has_brief == "yes"` — Dev was implementing. Spawn a fresh worker subagent named `bx-dev-dev` with input: "Resumed session. Your last task context is in the brief below. Continue from where you left off. {brief content}". Persist `codex_agents.dev = {agent_id, role:"dev", status:"running"}` and `teammates.dev = "dev-recovery"` before setting `waiting_for="dev"`.
 - `waiting_for == "dev"` + `dirty` is not empty — Dev made changes but didn't report Done. Spawn a fresh worker subagent named `bx-dev-dev` with input: "Resumed. You have uncommitted changes. Review them, finish up, and report Done." Persist `codex_agents.dev = {agent_id, role:"dev", status:"running"}` and `teammates.dev = "dev-recovery"` before setting `waiting_for="dev"`.
 - `waiting_for == "reviewers"` — Reviewer subagents already closed via close_agent (single-shot). Uncommitted changes exist from Dev. Re-run review: go to Task Loop Step 7 (Smart Reviewer Selection).
@@ -1386,6 +1798,9 @@ Report resume status based on the decision above.
 ## Solo Mode (--solo)
 
 If `--solo` flag: NO subagents. Lead works directly. The old bx:dev behavior.
+External review, its session flag, its selectors, `--auto-approve`, and the
+`external review` command are unsupported and must be rejected before any
+adapter/provider action.
 
 ### Enter Session
 
