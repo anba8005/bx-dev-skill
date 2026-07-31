@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -8,16 +9,24 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from unittest.mock import patch
 from pathlib import Path
 
 
 SKILL_ROOT = Path(__file__).parents[1]
 SCRIPT = SKILL_ROOT / "scripts" / "external_review.py"
+LIVE_SCRIPT = SKILL_ROOT / "scripts" / "live_external_review_smoke.py"
 spec = importlib.util.spec_from_file_location("bx_dev_external_review", SCRIPT)
 external_review = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = external_review
 assert spec.loader is not None
 spec.loader.exec_module(external_review)
+live_spec = importlib.util.spec_from_file_location("bx_dev_live_external_review", LIVE_SCRIPT)
+live_smoke = importlib.util.module_from_spec(live_spec)
+sys.modules[live_spec.name] = live_smoke
+assert live_spec.loader is not None
+live_spec.loader.exec_module(live_smoke)
 
 
 class ParsingTests(unittest.TestCase):
@@ -119,6 +128,15 @@ class ParsingTests(unittest.TestCase):
             ):
                 external_review.parse_findings(review)
 
+    def test_provider_diagnostics_keep_failure_context_but_redact_credentials(self):
+        diagnostic = external_review._redact_diagnostic(
+            "OpenCode failed: Authorization: Bearer super-secret token=abc123"
+        )
+        self.assertIn("OpenCode failed", diagnostic)
+        self.assertNotIn("super-secret", diagnostic)
+        self.assertNotIn("abc123", diagnostic)
+
+
     def test_prompt_combines_bx_review_scopes_and_read_only_contract(self):
         request = external_review.parse_request(json.dumps(self.request()))
         with tempfile.TemporaryDirectory() as temporary:
@@ -144,6 +162,26 @@ class ParsingTests(unittest.TestCase):
             "## F1 [major]",
         ):
             self.assertIn(phrase, prompt)
+
+
+class LiveSmokeHarnessTests(unittest.TestCase):
+    def test_live_harness_requires_explicit_per_run_opt_in(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            live_smoke._parse_options(["--agent", "codex"])
+
+    def test_live_harness_accepts_one_selected_provider_only_after_opt_in(self):
+        with patch.dict(
+            os.environ, {"BX_DEV_LIVE_EXTERNAL_REVIEW": "1"}, clear=True
+        ):
+            options = live_smoke._parse_options(
+                ["--agent", "codex", "--timeout-seconds", "30"]
+            )
+        self.assertEqual("codex", options.agent)
+        self.assertEqual(30, options.timeout_seconds)
 
 
 class AdapterIntegrationTests(unittest.TestCase):
@@ -184,6 +222,7 @@ if os.environ.get("FAKE_MUTATE"):
 pathlib.Path(os.environ["FAKE_CAPTURE"]).write_text(json.dumps({
     "name": name, "args": args, "prompt": prompt,
     "opencode": os.environ.get("OPENCODE_CONFIG_CONTENT"),
+    "opencode_data_home": os.environ.get("XDG_DATA_HOME"),
     "kimi_effort": os.environ.get("KIMI_MODEL_THINKING_EFFORT")
 }))
 review = os.environ.get("FAKE_REVIEW", "No findings.")
@@ -298,6 +337,7 @@ else:
                         {"permission": {"edit": "deny", "write": "deny"}},
                         json.loads(capture["opencode"]),
                     )
+                    self.assertIsNone(capture["opencode_data_home"])
                 if agent == "kimi":
                     self.assertEqual("high", capture["kimi_effort"])
                     self.assertNotIn("# bx-dev external code review", " ".join(capture["args"]))
@@ -315,6 +355,55 @@ else:
         result = json.loads(result_path.read_text())
         self.assertEqual("F1", result["findings"][0]["id"])
         self.assertFalse(list(result_path.parent.glob("*.tmp")))
+
+    def test_all_fake_providers_accept_terminal_no_findings_marker_after_prose(self):
+        review = (
+            "I reviewed the committed change and found no realistic regression.\n\n"
+            "No findings."
+        )
+        for agent in external_review.AGENTS:
+            with self.subTest(agent=agent):
+                completed, result_path, _ = self.run_adapter(agent, review=review)
+                self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+                self.assertEqual([], json.loads(result_path.read_text())["findings"])
+
+    def test_all_fake_providers_accept_exact_no_findings_marker(self):
+        for agent in external_review.AGENTS:
+            with self.subTest(agent=agent):
+                completed, result_path, _ = self.run_adapter(
+                    agent, review=" \nNo findings.\n"
+                )
+                self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+                self.assertEqual([], json.loads(result_path.read_text())["findings"])
+
+    def test_all_fake_providers_reject_findings_followed_by_no_findings_marker(self):
+        review = (
+            "## F1 [minor] Boundary\n"
+            "Location: app.py:1\n"
+            "Problem: Value two is rejected.\n"
+            "Evidence: two -> validator -> rejection\n"
+            "Recommendation: Accept two.\n\n"
+            "No findings."
+        )
+        for agent in external_review.AGENTS:
+            with self.subTest(agent=agent):
+                completed, result_path, _ = self.run_adapter(agent, review=review)
+                self.assertNotEqual(0, completed.returncode)
+                error = json.loads(result_path.read_text())["error"]
+                self.assertEqual("MALFORMED_OUTPUT", error["code"])
+                self.assertIn("contradictory", error["message"])
+
+    def test_completed_artifact_remains_authoritative_after_process_status_is_lost(self):
+        completed, result_path, _ = self.run_adapter("claude")
+        self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+
+        # The persistent reviewer must consume this durable artifact before it
+        # interprets a lost/late process result as an uncertain billed turn.
+        artifact = json.loads(result_path.read_text())
+        self.assertEqual("ok", artifact["status"])
+        self.assertEqual("claude", artifact["agent"])
+        self.assertTrue(artifact["session"]["id"])
+        self.assertEqual(self.head, artifact["head_sha"])
 
     def test_mutation_guard_fails_closed_and_writes_durable_error_artifact(self):
         completed, result_path, _ = self.run_adapter("codex", mutate=True)

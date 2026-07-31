@@ -60,19 +60,34 @@ clear the nested slot. Never reuse a Dev.
    plus pathspecs `:(exclude).bx-dev` and `:(exclude).bx-dev/**`; do not modify
    repository ignore files. Any status outside `.bx-dev/` blocks entry.
 2. Atomically persist a turn intent with status `prepared`, request hash,
-   selectors, base/head, expected provider session id, and result path.
+   selectors, base/head, expected provider session id, and the exact absolute
+   `result_path`. The request must use that same path. Never infer or replace a
+   result path during recovery: it is the correlation key for this provider
+   turn.
 3. Change intent to `in_progress`.
 4. Create a private one-use request directory outside the project (0700) and
-   JSON request (0600). Invoke:
+   JSON request (0600). Invoke the adapter through the host terminal with
+   `sandbox_permissions: require_escalated`; do not run it in the managed
+   worker sandbox. The host permission prompt is required and its concise
+   justification must say that the user authorized bx-dev external review and
+   identify the payload category: the committed code diff plus necessary
+   read-only project context, task/Scout/Dev/QA context, prior dispositions,
+   external CLI credentials, and persisted provider session state. Invoke:
 
    `python3 <adapter> --request-file <absolute-private-path>`
 
    Never pass the request through argv values, environment variables, shell
    interpolation, heredocs, or ordinary stdin. Never invoke a real provider in
-   tests.
-5. A complete atomic result artifact is authoritative and consumed once. If
-   invocation status is uncertain and no complete result exists, stop as
-   `uncertain_external_turn`; never automatically retry or fall back.
+   tests. If host permission is denied, surface the denial and stop; do not
+   probe the external CLI in the workspace sandbox or attempt a workaround.
+5. After the adapter exits, and again during recovery, read the exact
+   `intent.json.result_path` before interpreting the adapter process status.
+   A complete atomic JSON result (`schema_version: 1` and `status: ok` or
+   `status: error`) is authoritative, including when the shell exit status or
+   worker notification was lost or arrives late. Validate it, atomically mark
+   the intent `result_consumed` with a result digest, and consume it exactly
+   once. Only an `in_progress` intent with no complete artifact at its recorded
+   path is `uncertain_external_turn`; never automatically retry or fall back.
 6. Validate the adapter envelope and independently verify every finding against
    current source, applicable rules, and task authority. Classify it `fix`,
    `reject`, `optional`, or `needs user decision`. Raw Problem, Evidence,
@@ -252,16 +267,20 @@ An uninterrupted automatic sequence has at most 10 provider turns. Before turn
 affirmative matching response starts a new sequence and resets the counter.
 Any genuine user pause resets it after a valid response.
 
-Exact `No findings.` converges. Malformed output, provider/adapter failure,
+An output whose final meaningful line is exactly `No findings.` converges,
+including explanatory prose before that marker. Findings plus that terminal
+marker are malformed and fail closed. Provider/adapter failure,
 mutation, stale HEAD, failed/no-op remediation, failed verification, invalid
 commit result, or uncertain turn fails closed without retry/fallback.
 An auto iteration containing no applicable `fix` terminates as
 `non_converged_no_applicable_fixes` rather than invoking the provider again on
 the same HEAD.
 
-Durable artifacts are ground truth. A recovery reviewer may consume a complete
-unused result without a provider call. An `in_progress` intent with no complete
-result is uncertain. A lost Dev may be respawned from the approved artifact
+Durable artifacts are ground truth. A recovery reviewer first reads the exact
+durable `intent.json.result_path`; it may consume a complete unused result
+without a provider call, even when the original adapter exit/notification is
+missing. An `in_progress` intent with no complete result at that recorded path
+is uncertain. A lost Dev may be respawned from the approved artifact
 when the worktree is clean; dirty partial work requires scope validation before
 a fresh finish/verify Dev. Record explicit retry, skip, or cancel decisions.
 

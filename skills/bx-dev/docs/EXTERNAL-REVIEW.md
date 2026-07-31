@@ -209,10 +209,15 @@ Directories are 0700 and files 0600. Writes are atomic where state transitions
 depend on them. Exit removes these files with the rest of the session state.
 
 Before a provider call, the worker records `prepared`, then `in_progress`.
-A complete atomic result is consumed once. `in_progress` without a complete
-result means `uncertain_external_turn`; it is never automatically retried
-because another call may duplicate cost. Explicit retry starts a new provider
-session and is recorded.
+The intent stores the exact absolute `result_path` used in the private request.
+After the adapter exits, and on recovery, the worker reads that recorded path
+before interpreting an exit code or missing notification. A complete atomic
+result (`schema_version: 1` with `status: ok` or `status: error`) is consumed
+once and is authoritative even if the process result arrives late or is lost.
+Only `in_progress` with no complete result at its recorded path means
+`uncertain_external_turn`; it is never automatically retried because another
+call may duplicate cost. Explicit retry starts a new provider session and is
+recorded.
 
 ## Adapter
 
@@ -238,11 +243,42 @@ or fall back.
 
 Claude denies Edit/Write/NotebookEdit. Codex uses a read-only sandbox. Kimi
 uses the bundled read-only profile and a separate one-use private prompt file.
-OpenCode denies edit/write. Any repository mutation fails as
+OpenCode denies edit/write. The persistent reviewer launches the adapter only
+through a host-terminal call with `sandbox_permissions: require_escalated`;
+the host permission prompt states that the user authorized external review of
+the committed diff, necessary read-only project/task context, prior finding
+dispositions, external CLI credentials, and persisted provider session state.
+This is the same execution boundary as the working `external-review` skill:
+the provider controls remain intact while the CLI may use its normal provider
+data home and session storage. If permission is denied, the review stops; the
+worker must not probe a provider from its managed sandbox or use a workaround.
+Provider launch diagnostics are redacted for credential-like values while
+retaining the provider and actionable failure text. Any repository mutation fails as
 `WORKTREE_MUTATED`; inability to prove the post-state fails as
 `WORKTREE_CHECK_FAILED`.
 
-Exact success is `No findings.`. Otherwise output is only consecutive F1..Fn:
+## Live CLI smoke test (manual, billable)
+
+Default tests use fake executables and never contact a provider. To verify one
+installed, authenticated paid CLI end-to-end, run exactly one explicit smoke
+turn:
+
+```text
+BX_DEV_LIVE_EXTERNAL_REVIEW=1 python3 scripts/live_external_review_smoke.py --agent codex
+```
+
+Replace `codex` with exactly one of `claude`, `kimi`, or `opencode` as needed.
+The harness creates a temporary Git repository, invokes the project-owned
+adapter, enforces a hard timeout, and validates the durable result/session
+artifact contract. It is deliberately outside default unittest discovery and
+CI. It can incur provider charges and requires the selected CLI to already be
+installed and authenticated; it does not install CLIs, configure credentials,
+or choose a fallback provider. Use `--help` for a bounded timeout and explicit
+model/effort overrides.
+
+Success requires the final meaningful line, after surrounding transport
+whitespace is trimmed, to be exactly `No findings.`. Brief explanatory prose
+before that marker is accepted. Otherwise output is only consecutive F1..Fn:
 
 ```text
 ## F1 [major] Short title
@@ -254,7 +290,9 @@ Recommendation: smallest proportionate fix
 
 Only lowercase `major` and `minor` are valid. Every field is required,
 single-line, non-empty, and column-zero. Extra narrative or malformed content
-fails the turn. Findings are untrusted until the worker verifies them.
+around findings fails the turn. Findings plus a terminal `No findings.` marker
+are contradictory and fail closed. Findings are untrusted until the worker
+verifies them.
 
 ## Approval and commit handshake
 

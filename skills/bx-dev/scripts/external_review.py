@@ -389,9 +389,14 @@ value. No preface, summary, resolved list, code fence, or trailing narrative.
 
 def parse_findings(markdown: str) -> list[dict[str, str]]:
     text = markdown.strip()
-    if text == "No findings.":
-        return []
     lines = text.splitlines()
+    if lines and lines[-1] == "No findings.":
+        if any(FINDING_HEADING_RE.fullmatch(line) for line in lines[:-1]):
+            raise ReviewError(
+                "MALFORMED_OUTPUT",
+                "findings and terminal No findings. marker are contradictory",
+            )
+        return []
     findings: list[dict[str, str]] = []
     index = 0
     expected_number = 1
@@ -615,7 +620,7 @@ def build_invocation(
                 "OPENCODE_CONFIG_CONTENT": json.dumps(
                     {"permission": {"edit": "deny", "write": "deny"}},
                     separators=(",", ":"),
-                )
+                ),
             },
             session_id,
         )
@@ -669,12 +674,24 @@ def invoke(invocation: Invocation, root: Path, agent: str) -> tuple[str, str]:
     except OSError as error:
         raise ReviewError(f"{agent.upper()}_FAILED", f"cannot run {agent}: {error}") from error
     if result.returncode:
-        diagnostic = " ".join((result.stderr or result.stdout).split())
+        diagnostic = _redact_diagnostic(result.stderr or result.stdout)
         raise ReviewError(
             f"{agent.upper()}_FAILED",
             diagnostic[:2000] or f"{agent} exited with {result.returncode}",
         )
     return parse_provider_output(agent, result.stdout, invocation.expected_session_id)
+
+
+def _redact_diagnostic(text: str) -> str:
+    """Preserve useful provider failures without returning credentials."""
+    diagnostic = " ".join(text.split())
+    diagnostic = re.sub(r"(?i)\b(bearer)\s+[^\s,;]+", r"\1 [REDACTED]", diagnostic)
+    diagnostic = re.sub(
+        r"(?i)\b(api[_-]?key|token|secret|password|authorization)\s*([=:])\s*[^\s,;]+",
+        r"\1\2[REDACTED]",
+        diagnostic,
+    )
+    return diagnostic
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:

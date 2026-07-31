@@ -174,6 +174,17 @@ manual unless that exact command includes `--auto-approve`. If a command
 changes `--agent`, omitted model/effort values come from the newly selected
 CLI's bundled defaults instead of the previous CLI's configuration.
 
+Default tests never call a provider. For an explicit, potentially billable
+end-to-end smoke test of one installed and authenticated CLI, run:
+
+```text
+BX_DEV_LIVE_EXTERNAL_REVIEW=1 python3 skills/bx-dev/scripts/live_external_review_smoke.py --agent codex
+```
+
+Replace `codex` with one selected provider as needed. The harness uses a
+temporary Git repository, has a bounded timeout, and is excluded from default
+test discovery and CI. See `skills/bx-dev/docs/EXTERNAL-REVIEW.md` for details.
+
 No external issue tracker, external memory service, messaging bridge, or
 non-bundled agent template pack is required.
 

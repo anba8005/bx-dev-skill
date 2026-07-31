@@ -32,6 +32,7 @@ class WorkflowContractTests(unittest.TestCase):
     def test_required_project_owned_files_exist(self):
         for relative in (
             "scripts/external_review.py",
+            "scripts/live_external_review_smoke.py",
             "scripts/external_review_digest.py",
             "config/external-review-defaults.json",
             "config/session-defaults.json",
@@ -372,6 +373,20 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(text, self.worker)
         self.assertIn("Lead must never run the adapter", self.worker)
         self.assertIn("Do not include raw Problem/Evidence/Recommendation", self.worker)
+
+    def test_external_result_artifact_is_the_durable_turn_correlation_key(self):
+        combined = self.protocol + self.worker
+        for text in (
+            "exact absolute `result_path`",
+            "before interpreting the adapter process status",
+            "result_consumed",
+            "process result arrives late or is lost",
+            "sandbox_permissions: require_escalated",
+            "host permission prompt",
+            "Live CLI smoke test (manual, billable)",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, combined)
 
     def test_manual_auto_cap_and_one_commit_per_batch(self):
         combined = self.skill + self.protocol + self.worker
