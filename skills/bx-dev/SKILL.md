@@ -52,6 +52,14 @@ Exception: `--solo` flag — Lead works directly, no subagents. See "Solo Mode" 
 
 Global AGENTS.md rules (executor, delegation matrix) are DISABLED during bx-dev.
 
+## Bundled Resource Paths
+
+`skill_root` is the absolute directory containing this active bx-dev
+`SKILL.md`, obtained from the loaded skill's metadata at activation. It is not
+the target project's `pwd`. Every bundled resource path used by the workflow
+is resolved from `skill_root`; for example, the session defaults file is
+`${skill_root}/config/session-defaults.json`.
+
 ## State Files
 
 ```
@@ -65,6 +73,7 @@ State JSON shape:
 {
   "active": true,
   "branch": "dev/auth-fixes",
+  "base_branch": "main",
   "topic": "auth fixes",
   "team_name": "bx-dev-super-test",
   "mode": "team",
@@ -229,7 +238,8 @@ Parse from `$ARGUMENTS`:
 | `--no-plan-approve` | Skip the default approval pause and immediately implement after SCOUT. |
 | `--plan-approve` | DEPRECATED no-op. Plan approval is now the default; this flag is accepted for backward compatibility and changes nothing. |
 | `--sop` | DEPRECATED no-op. Squash-on-push is now the default; this flag is accepted for backward compatibility and silently ignored. Use `--no-sop` to opt out. |
-| `--no-sop` | Disable default squash. Push uses `--merge` (preserves all per-task commits in `dev` log) instead of `--squash`. |
+| `--no-sop` | Disable default squash. Push uses `--merge` (preserves all per-task commits in the integration branch log) instead of `--squash`. |
+| `--base-branch NAME` | Integration branch for this session. Defaults to `base_branch` in `${skill_root}/config/session-defaults.json`. |
 | `--external-review` | Run a project-owned external CLI review after each normal task commit and initial QA. Team mode only. |
 | `--agent NAME` | External CLI: `claude`, `codex`, `kimi`, or `opencode`. Requires `--external-review`. |
 | `--model MODEL` | External provider model override. Requires `--external-review`. |
@@ -297,7 +307,7 @@ All commits follow [Conventional Commits](https://www.conventionalcommits.org/) 
 /bx:dev [topic] [flags]     <-- enter session, create branch, spawn team
   user: do X                 <-- Scout + implement + review + commit
   user: now do Y             <-- Scout + implement + review + commit
-  user: push                 <-- tests, push, PR -> dev, merge
+  user: push                 <-- tests, push, PR -> base branch, merge
   user: do Z                 <-- more work
   user: push                 <-- another push cycle
   user: exit                 <-- end session, cleanup
@@ -335,21 +345,50 @@ fi
 ```
 If found -> go to Recovery section.
 
-### Step 2: Ensure dev branch exists
+### Step 2: Parse flags and resolve the base branch
+
+Parse the complete flag set before any Git mutation, applying the strict option
+rules in Step 6. `--base-branch NAME` is optional and may appear exactly once.
+When omitted, read the default from the bundled
+`${skill_root}/config/session-defaults.json` (never from the external-review
+provider configuration):
+
+```bash
+session_defaults_path="${skill_root}/config/session-defaults.json"
+default_base_branch=$(jq -er '.base_branch | strings | select(length > 0)' \
+  "$session_defaults_path") || {
+  echo "Invalid $session_defaults_path: base_branch must be a non-empty string."
+  exit 1
+}
+base_branch="${explicit_base_branch:-$default_base_branch}"
+git check-ref-format --branch "$base_branch" >/dev/null || {
+  echo "Invalid --base-branch value: $base_branch"
+  exit 1
+}
+```
+
+Reject an unknown option, a duplicate `--base-branch`, or `--base-branch`
+without exactly one value. `NAME` must pass `git check-ref-format --branch`.
+
+### Step 3: Fetch and verify the integration branch
 
 ```bash
 git fetch origin
-if ! git show-ref --verify --quiet refs/remotes/origin/dev; then
-    git checkout -b dev main && git push -u origin dev
+if ! git show-ref --verify --quiet "refs/remotes/origin/${base_branch}"; then
+    echo "Integration branch origin/${base_branch} does not exist."
+    exit 1
 fi
 ```
 
-### Step 3: Create session branch
+Stop here if the remote branch is absent. Do not create an integration branch
+or create a session branch before this verification succeeds.
+
+### Step 4: Create session branch
 
 - If user passed a topic (`/bx:dev auth fixes`): `slug` = kebab-case of topic, max 30 chars.
 - If no topic: `slug` = `adhoc-{YYYYMMDD-HHmm}`
 
-> Naming convention: `dev/${slug}` by default. If a leaf ref `dev` exists locally (refs collision), fallback to `adhoc/${slug}`. Both prefixes are still branched from `origin/dev` — only the name differs. Never invent a new prefix on the fly; use exactly these two.
+> Naming convention: `dev/${slug}` by default. If a leaf ref `dev` exists locally (refs collision), fallback to `adhoc/${slug}`. Both prefixes are branched from `origin/${base_branch}` — only the name differs. The working-branch prefix is independent of the integration branch. Never invent a new prefix on the fly; use exactly these two.
 
 ```bash
 session_branch="dev/${slug}"
@@ -363,18 +402,18 @@ if git show-ref --verify --quiet refs/heads/dev; then
   echo "⚠ Refs collision: leaf branch 'dev' exists locally → using fallback prefix 'adhoc/' for session branch."
 fi
 
-git checkout -b "$session_branch" origin/dev
+git checkout -b "$session_branch" "origin/${base_branch}"
 git push -u origin "$session_branch"
 ```
 
-### Step 4: Detect commit language
+### Step 5: Detect commit language
 
 ```bash
 git log --oneline -10
 ```
 Detect language of existing commits (Russian / English). Use the same for all commits this session.
 
-### Step 5: Parse flags
+### Step 6: Validate the resolved flags
 
 ⛔ **STRICT PARSING — NO INFERENCE.** Lead parses ONLY the literal flag tokens listed below. Lead does NOT infer flags from context (\"this is just tests, let's skip review\"), does NOT alias unknown flags to known ones, does NOT silently drop or substitute flags. If a flag is not explicitly in `$ARGUMENTS`, its value is the default below — period.
 
@@ -386,7 +425,8 @@ Extract from `$ARGUMENTS`:
 --no-plan-approve -> flags.plan_approve = false
 --plan-approve   -> (no-op, DEPRECATED — plan approval is now the default; accepted for backward compatibility and silently ignored)
 --sop            -> (no-op, DEPRECATED — squash is now the default; accepted for backward compatibility, silently ignored)
---no-sop         -> flags.squash_on_push = false   # disable default squash; use regular merge commit on push (preserves per-task commits in dev log)
+--no-sop         -> flags.squash_on_push = false   # disable default squash; use regular merge commit on push (preserves per-task commits in the integration branch log)
+--base-branch NAME -> base_branch = NAME           # defaults to $skill_root/config/session-defaults.json
 --external-review -> flags.external_review = true
 --agent NAME      -> external_review_config.agent (claude|codex|kimi|opencode)
 --model MODEL     -> external_review_config.model
@@ -397,17 +437,20 @@ Defaults: `solo=false`, `careful=false`, `no_review=false`,
 `plan_approve=true`, `squash_on_push=true`, `external_review=false`,
 `external_auto_approve=false`, and `mode="team"`. Resolve omitted external
 selectors from `config/external-review-defaults.json` only after validation.
+Resolve an omitted `base_branch` from
+`${skill_root}/config/session-defaults.json` in Step 2.
 Do not invoke a provider during session entry.
 
 **Strict option handling:** reject unknown or duplicate options and missing
-values. `--agent`, `--model`, `--effort`, or `--auto-approve` without
+values. `--base-branch` must occur at most once, have one value, and pass
+`git check-ref-format --branch`. `--agent`, `--model`, `--effort`, or `--auto-approve` without
 `--external-review` is an error and must not silently enable review. Agent must
 be one of the four listed values. Model/effort use the adapter's bounded safe
 selector grammar; Kimi effort is only `low|medium|high|xhigh|max`.
 
 **Flag echo (MANDATORY)**: immediately after parsing, BEFORE creating team or spawning Dev, Lead MUST echo the resolved flag set to user in one line:
 
-> `Flags resolved: solo={true|false}, careful={true|false}, no_review={true|false}, plan_approve={true|false}, squash_on_push={true|false}, external_review={true|false}, external_agent="{agent}", external_model="{model}", external_effort="{effort}", external_auto_approve={true|false}, mode="{team|solo}".`
+> `Flags resolved: base_branch="{base_branch}", solo={true|false}, careful={true|false}, no_review={true|false}, plan_approve={true|false}, squash_on_push={true|false}, external_review={true|false}, external_agent="{agent}", external_model="{model}", external_effort="{effort}", external_auto_approve={true|false}, mode="{team|solo}".`
 
 This makes silent flag-misinterpretation impossible — user sees what Lead understood and can stop the session if wrong before any work happens.
 
@@ -425,7 +468,7 @@ This makes silent flag-misinterpretation impossible — user sees what Lead unde
 
 Rationale: silent flag-dropping or silent flag-inference leaves users confused when a promised agent (QA, reviewers, user-approval gate) never appears, OR a promised flag (squash) is silently swapped for an unrelated one (skip-review). Prefer a clear error / mandatory echo at Phase 0 over a mysterious missing/extra behavior mid-session.
 
-### Step 5.5: Collect dev-server URL (if --careful with web interface)
+### Step 6.5: Collect dev-server URL (if --careful with web interface)
 
 If `flags.careful == true`:
 - Ask user once: "`--careful` spawns a QA subagent that opens a browser MCP. What dev-server URL should QA use? (e.g., `http://localhost:3000`, or `none` if this is a CLI/API project, or `later` to set it via `set dev-server <url>` once the server is up)"
@@ -435,47 +478,63 @@ If `flags.careful == true`:
   - `later` or empty -> store empty string; remind user: "You can set it anytime during the session with `set dev-server <url>`. Until then, QA will block on browser tasks."
 - This skill does NOT start the server. If user hasn't started it yet, tell them to do so before the first `--careful` task, or use `later` and set the URL after starting it.
 
-### Step 6: Spawn Dev (if not --solo)
+### Step 7: Spawn Dev (if not --solo)
 
 `{lead_name}` is the literal string `"lead"` — used inside spawn prompts so the Dev subagent knows who to address its result to.
 
 Spawn Dev for the FIRST task only when there is a real first task to brief — bx:dev does NOT pre-spawn a Dev that sits idle. The first Dev spawn happens at the start of Main Loop iteration 1 (see "Spawn Dev" inside the Main Loop), with the actual task brief.
 
-For now (Phase 0 Step 6) record no live Dev:
+For now (Phase 0 Step 7) record no live Dev:
 `state.teammates.dev = null` and `state.codex_agents.dev = null`. The spawn
 happens when the user provides their first task in the Main Loop.
 
-### Step 7: Save session state
+### Step 8: Save session state
 
 ```bash
 SESSION_ID="${session_id:-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p ".bx-dev/${SESSION_ID}"
-cat > ".bx-dev/${SESSION_ID}/state.json" <<EOF
-{
-  "active": true,
-  "branch": "${session_branch}",
-  "topic": "${topic}",
-  "team_name": "bx-dev-${project}",
-  "mode": "${mode}",
-  "teammates": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null},
-  "codex_agents": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null},
-  "waiting_for": "",
-  "task_count": 0,
-  "push_count": 0,
-  "flags": {"solo": ${solo}, "careful": ${careful}, "no_review": ${no_review}, "plan_approve": ${plan_approve}, "squash_on_push": ${squash_on_push:-true}, "external_review": ${external_review:-false}, "external_auto_approve": ${external_auto_approve:-false}},
-  "external_review_config": {"agent": "${external_agent}", "model": "${external_model}", "effort": "${external_effort}"},
-  "current_task": null,
-  "last_task": null,
-  "external_review_run": null,
-  "dev_server_url": "${dev_server_url:-}",
-  "completed_tasks": []
-}
-EOF
+jq -n \
+  --arg branch "$session_branch" \
+  --arg base_branch "$base_branch" \
+  --arg topic "$topic" \
+  --arg team_name "bx-dev-$project" \
+  --arg mode "$mode" \
+  --arg external_agent "$external_agent" \
+  --arg external_model "$external_model" \
+  --arg external_effort "$external_effort" \
+  --arg dev_server_url "${dev_server_url:-}" \
+  --argjson solo "$solo" \
+  --argjson careful "$careful" \
+  --argjson no_review "$no_review" \
+  --argjson plan_approve "$plan_approve" \
+  --argjson squash_on_push "${squash_on_push:-true}" \
+  --argjson external_review "${external_review:-false}" \
+  --argjson external_auto_approve "${external_auto_approve:-false}" \
+  '{
+    "active": true,
+    "branch": $branch,
+    "base_branch": $base_branch,
+    "topic": $topic,
+    "team_name": $team_name,
+    "mode": $mode,
+    "teammates": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null},
+    "codex_agents": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null},
+    "waiting_for": "",
+    "task_count": 0,
+    "push_count": 0,
+    "flags": {"solo": $solo, "careful": $careful, "no_review": $no_review, "plan_approve": $plan_approve, "squash_on_push": $squash_on_push, "external_review": $external_review, "external_auto_approve": $external_auto_approve},
+    "external_review_config": {"agent": $external_agent, "model": $external_model, "effort": $external_effort},
+    "current_task": null,
+    "last_task": null,
+    "external_review_run": null,
+    "dev_server_url": $dev_server_url,
+    "completed_tasks": []
+  }' > ".bx-dev/${SESSION_ID}/state.json"
 ```
 
-### Step 8: Tell user
+### Step 9: Tell user
 
-"Session started on `{session_branch}`. [team mode / solo mode]. Tell me what to do. Say `push` when ready to merge into dev, `exit` to end."
+"Session started on `{session_branch}` from `origin/{base_branch}`. [team mode / solo mode]. Tell me what to do. Say `push` when ready to merge into `{base_branch}`, `exit` to end."
 
 ---
 
@@ -1156,9 +1215,9 @@ jq --arg u "$url" '.dev_server_url = $u' .bx-dev/<session-id>/state.json > .bx-d
 
 Tell user: `"Dev-server URL set to {url}. QA (--careful) will use this for browser MCP checks."`
 
-Use case: user started `/bx:dev feat-x --careful` but answered `none` in Phase 0 Step 5.5 (or forgot to start the server), then later started the dev-server and wants QA to actually check the browser. This command updates state without restarting the session.
+Use case: user started `/bx:dev feat-x --careful` but answered `none` in Phase 0 Step 6.5 (or forgot to start the server), then later started the dev-server and wants QA to actually check the browser. This command updates state without restarting the session.
 
-Note: this command ONLY sets the URL. It does NOT start a dev-server — that is your responsibility. See Step 5.5 for the initial collection flow.
+Note: this command ONLY sets the URL. It does NOT start a dev-server — that is your responsibility. See Step 6.5 for the initial collection flow.
 
 ---
 
@@ -1179,6 +1238,10 @@ intentionally accumulates work until `push`.
 Read mode and dirty state:
 ```bash
 mode=$(jq -r '.mode' .bx-dev/<session-id>/state.json)
+base_branch=$(jq -er '.base_branch | strings | select(length > 0)' .bx-dev/<session-id>/state.json) || {
+  echo "Session state is missing base_branch; cannot continue."
+  exit 1
+}
 dirty=$(git status --porcelain --untracked-files=all)
 ```
 
@@ -1201,7 +1264,7 @@ If `mode == "solo"` and `dirty` is non-empty:
 
 Now check committed changes:
 ```bash
-git log origin/dev..HEAD --oneline
+git log "origin/${base_branch}"..HEAD --oneline
 ```
 If nothing -> "Nothing to push." Continue session.
 
@@ -1233,21 +1296,21 @@ Lead creates the PR directly in both team and solo mode (Lead already has the fu
 
 ```bash
 pr_url=$(gh pr create \
-  --base dev \
+  --base "${base_branch}" \
   --head "${session_branch}" \
   --title "<summary of all tasks since last push>" \
   --body "$(cat <<'PR_BODY'
 Ad-hoc changes from /bx:dev session.
 
 Tasks:
-$(git log origin/dev..HEAD --oneline)
+$(git log "origin/${base_branch}"..HEAD --oneline)
 PR_BODY
 )")
 ```
 
 If `gh pr create` fails (e.g., PR already exists) — check for existing PR:
 ```bash
-pr_url=$(gh pr list --head "${session_branch}" --base dev --json url -q '.[0].url')
+pr_url=$(gh pr list --head "${session_branch}" --base "${base_branch}" --json url -q '.[0].url')
 ```
 If still no PR — tell user the error, STOP.
 
@@ -1262,7 +1325,7 @@ squash=$(jq -r '.flags.squash_on_push' .bx-dev/<session-id>/state.json)
 if [ "$squash" = "true" ]; then merge_op="pr-merge-squash"; else merge_op="pr-merge-merge"; fi
 ```
 
-**Merge strategy:** default is `--squash` (clean linear log in `dev`, one commit per push). Use session flag `--no-sop` to fall back to `--merge` (all per-task commits preserved on `dev` as a merge commit).
+**Merge strategy:** default is `--squash` (one clean integration-branch commit per push). Use session flag `--no-sop` to fall back to `--merge` (all per-task commits preserved as a merge commit).
 
 #### Step 5 — Team mode (state.mode == "team")
 
@@ -1270,9 +1333,9 @@ Lead does NOT run `gh pr merge` directly. Lead spawns a **Merger teammate** to e
 
 1. **Assemble MERGE_BRIEF.** Capture read-only git context first:
    ```bash
-   commits_summary=$(git log origin/dev..${session_branch} --oneline)
-   diff_stat=$(git diff --stat origin/dev..${session_branch})
-   recent_target=$(git log --oneline -10 origin/dev)
+   commits_summary=$(git log "origin/${base_branch}"..${session_branch} --oneline)
+   diff_stat=$(git diff --stat "origin/${base_branch}"..${session_branch})
+   recent_target=$(git log --oneline -10 "origin/${base_branch}")
    N=$(echo "$commits_summary" | wc -l | tr -d ' ')
    one_line_summary=$(echo "$commits_summary" | head -1)
    ```
@@ -1290,7 +1353,7 @@ Lead does NOT run `gh pr merge` directly. Lead spawns a **Merger teammate** to e
      ```
      Operation: ${merge_op}
      Source branch: ${session_branch}
-     Target branch: dev
+     Target branch: ${base_branch}
      PR URL: ${pr_url}
      Scope / intent: Ad-hoc /bx:dev session push — ${N} commits since last push: ${one_line_summary}
      What changed (diff summary):
@@ -1299,7 +1362,7 @@ Lead does NOT run `gh pr merge` directly. Lead spawns a **Merger teammate** to e
      ${diff_stat}
      Recent commits on target:
      ${recent_target}
-     Expected post-merge state: dev tip contains session's changes (as a single squashed commit if Operation is pr-merge-squash, as a merge commit preserving per-task history if Operation is pr-merge-merge); session branch ${session_branch} preserved (delete_branch=false) for continued work.
+     Expected post-merge state: ${base_branch} tip contains session's changes (as a single squashed commit if Operation is pr-merge-squash, as a merge commit preserving per-task history if Operation is pr-merge-merge); session branch ${session_branch} preserved (delete_branch=false) for continued work.
      Delete branch: false
      ```
 
@@ -1363,29 +1426,29 @@ fi
 
 If `gh pr merge` fails → show the error to user, STOP. Do NOT proceed to Step 6.
 
-### Step 6: Sync session branch with dev
+### Step 6: Sync session branch with the integration branch
 
-After PR merge lands on `dev`, pull it back into the session branch so the next task starts from the merged tip:
+After PR merge lands on `${base_branch}`, pull it back into the session branch so the next task starts from the merged tip:
 
 ```bash
-git pull origin dev --ff-only
+git pull origin "${base_branch}" --ff-only
 ```
 If ff-only succeeds → proceed to Step 7.
 
-If ff-only fails (divergent — e.g., a concurrent push to `dev` from elsewhere landed between Step 5 and now):
+If ff-only fails (divergent — e.g., a concurrent push to `${base_branch}` from elsewhere landed between Step 5 and now):
 
 **Team mode:**
 Lead does NOT run `git merge` directly. Lead spawns a **Merger teammate** (operation `merge`) for the local sync.
 1. Assemble brief:
    ```
    Operation: merge
-   Source branch: origin/dev
+   Source branch: origin/${base_branch}
    Target branch: ${session_branch}    (already checked out)
    PR URL: N/A (local merge, not pr-merge)
-   Scope / intent: Post-push sync — pull concurrent origin/dev changes back into session branch ${session_branch} after our own push merged.
-   What changed (diff summary): <git log --oneline ${session_branch}..origin/dev> + <git diff --stat ${session_branch}..origin/dev>
+   Scope / intent: Post-push sync — pull concurrent origin/${base_branch} changes back into session branch ${session_branch} after our own push merged.
+   What changed (diff summary): <git log --oneline ${session_branch}..origin/${base_branch}> + <git diff --stat ${session_branch}..origin/${base_branch}>
    Recent commits on target: <git log --oneline -10 ${session_branch}>
-   Expected post-merge state: session branch tip contains origin/dev's latest commits merged in.
+   Expected post-merge state: session branch tip contains origin/${base_branch}'s latest commits merged in.
    ```
    (`Delete branch` is omitted — N/A for local merge.)
 
@@ -1402,12 +1465,12 @@ Lead does NOT run `git merge` directly. Lead spawns a **Merger teammate** (opera
 
 5. Route on verdict:
    - **`CLEAN`** / **`CONFLICT_RESOLVED`**: proceed to Step 7.
-   - **Any other exact template status**: show Merger's verdict to user. STOP Push. Session intact. Do NOT proceed to Step 7 (push_count is NOT incremented on sync failure — the main PR-merge already landed on `dev`, but the session branch is now out of sync with `dev` and needs user attention).
+   - **Any other exact template status**: show Merger's verdict to user. STOP Push. Session intact. Do NOT proceed to Step 7 (push_count is NOT incremented on sync failure — the main PR-merge already landed on `${base_branch}`, but the session branch is now out of sync with `${base_branch}` and needs user attention).
 
 **Solo mode:**
 Lead resolves directly:
 ```bash
-git merge origin/dev --no-edit
+git merge "origin/${base_branch}" --no-edit
 ```
 If merge conflicts → apply **Merge Protocol** (`docs/MERGE-PROTOCOL.md`), Steps 0 through 6:
 - **Step 0** — DETECT `operation="merge"` via `.git/MERGE_HEAD` (NOT `REBASE_HEAD`); record for later `--abort` / `--continue`.
@@ -1429,8 +1492,8 @@ jq '.push_count += 1' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/sta
 ```
 
 Tell user (include `"via Merger"` only in team mode):
-- Team mode: `"Pushed ({squash ? "squash" : "merge"}) into dev via Merger. Continue or exit."`
-- Solo mode: `"Pushed ({squash ? "squash" : "merge"}) into dev. Continue or exit."`
+- Team mode: `"Pushed ({squash ? "squash" : "merge"}) into {base_branch} via Merger. Continue or exit."`
+- Solo mode: `"Pushed ({squash ? "squash" : "merge"}) into {base_branch}. Continue or exit."`
 
 ---
 
@@ -1452,8 +1515,12 @@ escape hatch and must close any live external reviewer before resetting work.
 
 Collect facts without mutating anything:
 ```bash
+base_branch=$(jq -er '.base_branch | strings | select(length > 0)' .bx-dev/<session-id>/state.json) || {
+  echo "Session state is missing base_branch; cannot exit safely."
+  exit 1
+}
 dirty=$(git status --porcelain)
-unpushed=$(git log origin/dev..HEAD --oneline 2>/dev/null | wc -l)
+unpushed=$(git log "origin/${base_branch}"..HEAD --oneline 2>/dev/null | wc -l)
 ```
 Record the initial `dirty` state and pre-exit `HEAD` (in-memory) for reporting
 and explicit user-requested discard options. Do not automatically roll back a
@@ -1491,7 +1558,7 @@ Recompute `unpushed` (it may have grown by 1 after the finalize commit).
 
 If `unpushed == 0`: nothing to push, proceed to Step 4.
 
-If `unpushed > 0`: run **Push Command** (all 7 steps: 1 check changes, 2 run tests, 3 push branch, 4 create PR, 5 merge PR, 6 sync session with dev, 7 state + tell user). Uses `--squash` if `flags.squash_on_push == true` (default), otherwise `--merge` (`--no-sop`). Intercept failures and abort exit:
+If `unpushed > 0`: run **Push Command** (all 7 steps: 1 check changes, 2 run tests, 3 push branch, 4 create PR, 5 merge PR, 6 sync session with the integration branch, 7 state + tell user). Uses `--squash` if `flags.squash_on_push == true` (default), otherwise `--merge` (`--no-sop`). Intercept failures and abort exit:
 
 #### 3a. Tests fail (Push Step 2)
 ABORT exit. Tell user:
@@ -1509,7 +1576,7 @@ Exit aborted: test suite failed on {N} test(s).
 STOP. Do NOT touch teammates, background processes, branch, or state.
 
 #### 3b. PR creation or merge fails (Push Step 4 — `gh pr create`, OR Push Step 5 solo-mode `gh pr merge`)
-ABORT exit with the same "session intact" preservation logic as 3a. Show the exact `gh` error to the user. Common causes: no `dev` branch on remote, auth expired, PR permission denied. Options shown:
+ABORT exit with the same "session intact" preservation logic as 3a. Show the exact `gh` error to the user. Common causes: missing configured integration branch on remote, auth expired, PR permission denied. Options shown:
 ```
   1. Fix the remote issue, then `exit` again.
   2. `discard` → keep everything local, exit without push.
@@ -1521,7 +1588,7 @@ Apply MERGE-PROTOCOL.md (solo mode) or Merger teammate resolves per `CONFLICT_RE
 ```
 Exit paused: concurrent conflict in {file}:{line}.
   Your change: {diff}
-  Origin/dev change: {diff}
+  Origin/{base_branch} change: {diff}
   Resolution? (your / theirs / custom)
 ```
 Wait for user. After resolution → continue Push. If the user types `abort` instead of a resolution → treat as 3b abort (session intact, push reverted via `git merge --abort`).
@@ -1531,12 +1598,12 @@ In team mode: if Merger returns any verdict other than `CLEAN` or
 `ROLLBACK_TEST_REGRESSION`, `ESCALATION_CC`, `ESCALATION_PROTOCOL`,
 `STALE_BASELINE`, `OTHER_GIT_FAIL`) → ABORT exit with the same session-intact
 preservation as 3a. Show Merger's verbatim verdict text to user. Note that the
-PR merge in Push Step 5 has already landed on `dev` at this point — only the
-session branch is out of sync. `push_count` is NOT incremented (Push Step 7 was
+PR merge in Push Step 5 has already landed on `{base_branch}` at this point —
+only the session branch is out of sync. `push_count` is NOT incremented (Push Step 7 was
 not reached).
 
 #### 3d. Push succeeded (Push Steps 5 + 6 both CLEAN)
-Increment `push_count` (done by Push Step 7). Tell user briefly: `"Pushed ({squash ? "squash" : "merge"}) into dev{ via Merger if team mode}."` Proceed to Step 4.
+Increment `push_count` (done by Push Step 7). Tell user briefly: `"Pushed ({squash ? "squash" : "merge"}) into {base_branch}{ via Merger if team mode}."` Proceed to Step 4.
 
 #### 3e. Merger failure during PR merge (Push Step 5 — team mode only)
 Team mode only. Merger returned a non-CLEAN / non-CONFLICT_RESOLVED verdict on the PR merge itself (examples: `ROLLBACK_TEST_REGRESSION`, `ROLLBACK_COVERAGE_DEGRADATION`, `ROLLBACK_SMOKE_FAIL`, `ROLLBACK_SEMANTIC_FAIL`, `ROLLBACK_COMMITS_MISSING`, `ROLLBACK_CONTINUE_FAIL`, `ESCALATION_CC`, `ESCALATION_PROTOCOL`, `STALE_BASELINE`, `BASELINE_UNUSABLE`, `TEST_INFRA_FAIL`, `UNRECOVERABLE_AFTER_PR_MERGE`, `OTHER_GIT_FAIL`, `BRANCH_PROTECTION_BLOCKED`).
@@ -1591,16 +1658,16 @@ Proceed to Step 6 without delay.
 
 Codex single-shot subagents leave nothing to tear down. This step exists only as a numbering anchor for downstream Step 7.
 
-### Step 7: Switch to dev
+### Step 7: Switch to the integration branch
 
 ```bash
-git checkout dev && git pull origin dev
+git checkout "${base_branch}" && git pull origin "${base_branch}"
 ```
 
 ### Step 8: Delete session branch
 
 ```bash
-unpushed=$(git log origin/dev..HEAD --oneline 2>/dev/null | wc -l)
+unpushed=$(git log "origin/${base_branch}"..HEAD --oneline 2>/dev/null | wc -l)
 ```
 Since Step 3 succeeded and synced, this should be 0.
 If `unpushed == 0` AND `push_count > 0`:
@@ -1628,7 +1695,7 @@ Session ended.
   Pushes: {push_count}  (+{1 if auto-pushed this exit else 0})
   Background processes killed: {N}
   Branch {session_branch}: deleted
-  You are on dev.
+  You are on {base_branch}.
 ```
 
 ### Abort Reference — what survives an aborted exit
@@ -1652,7 +1719,7 @@ If the user really wants to abandon everything without pushing (e.g., experiment
 - Skip Steps 2 and 3 entirely.
 - Run Steps 4-9 directly.
 - Tell user: `"Force exit: {unpushed} unpushed commit(s) and {dirty count} uncommitted change(s) were DISCARDED. Session branch {session_branch} deleted."`
-- Before Step 7, if dirty or unpushed: `git reset --hard origin/dev && git clean -fd` to strip local work. This is destructive — only on explicit `exit!` / `force exit`.
+- Before Step 7, read `base_branch` from state; if it is missing, STOP rather than selecting a fallback. If dirty or unpushed: `git reset --hard "origin/${base_branch}" && git clean -fd` to strip local work. This is destructive — only on explicit `exit!` / `force exit`.
 
 ---
 
@@ -1690,7 +1757,9 @@ needed for `close_agent`.
 cat .bx-dev/<session-id>/state.json
 ```
 
-Read `branch`, `mode`, `flags`, `teammates`, `task_count`, `push_count`, `completed_tasks`.
+Read `branch`, `base_branch`, `mode`, `flags`, `teammates`, `task_count`,
+`push_count`, `completed_tasks`. `base_branch` is required: do not infer or
+default it for a recovered session.
 
 Also read `.bx-dev/<session-id>/context.md` if it exists — this contains the session progress log with details of each completed task.
 
@@ -1699,13 +1768,21 @@ Reset logical teammates only after reading state:
 jq '.teammates = {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null} | .lead_session_id = ""' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
 ```
 
-### Step 2: Check branch exists
+### Step 2: Check persisted branches exist
 
 ```bash
-git show-ref --verify refs/heads/${branch}
+base_branch=$(jq -er '.base_branch | strings | select(length > 0)' .bx-dev/<session-id>/state.json) || {
+  echo "Recovered session state is missing base_branch; cannot safely resume."
+  exit 1
+}
+git fetch origin
+git show-ref --verify "refs/remotes/origin/${base_branch}"
+git show-ref --verify "refs/heads/${branch}"
 ```
-- Branch exists -> `git checkout ${branch}`.
-- Branch gone -> clean up state files, start fresh.
+- Both branches exist -> `git checkout ${branch}`.
+- The session branch is gone -> clean up state files, start fresh.
+- The persisted integration branch is absent -> STOP and ask the user to restore
+  `origin/${base_branch}`; do not select a fallback branch.
 
 ### Step 3: (no-op — no team to recreate)
 
@@ -1778,10 +1855,10 @@ step that payload implies. Do NOT re-spawn the role in that case.
 - `waiting_for == "reviewers"` — Reviewer subagents already closed via close_agent (single-shot). Uncommitted changes exist from Dev. Re-run review: go to Task Loop Step 7 (Smart Reviewer Selection).
 - `waiting_for == "qa"` — QA spawn died before returning. Spawn fresh QA with last task context. Persist `codex_agents.qa = {agent_id, role:"qa", status:"running"}` and `teammates.qa = "qa-recovery"` before setting `waiting_for="qa"`.
 - `waiting_for == "merger"` — Merger subagent died mid-Push (Step 5 PR merge OR Step 6 sync-merge fallback). The crash may have happened before, during, or after the actual git operation. **Do NOT auto-respawn Merger** — a stage-c-only recovery requires knowing the merge landed, which Lead cannot determine reliably here. Safe recovery: check ground truth.
-  - Read the latest `gh pr view <session_branch> --json state,mergeCommit -q '.state,.mergeCommit.oid'` — if PR is `MERGED` → the PR merge from Push Step 5 already landed; session branch may still be out of sync with dev. Tell user: `"Resumed: the last push's PR merge already landed on dev (sha {merge_sha}), but Merger crashed before reporting. Run 'push' again to re-attempt the session-branch sync, or just continue with new tasks (session branch will drift until the next successful push)."` Clear `state.teammates.merger` + `state.waiting_for` atomically. Do NOT increment push_count (Push Step 7 was never reached — out of caution).
+  - Read the latest `gh pr view <session_branch> --json state,mergeCommit -q '.state,.mergeCommit.oid'` — if PR is `MERGED` → the PR merge from Push Step 5 already landed; session branch may still be out of sync with `{base_branch}`. Tell user: `"Resumed: the last push's PR merge already landed on {base_branch} (sha {merge_sha}), but Merger crashed before reporting. Run 'push' again to re-attempt the session-branch sync, or just continue with new tasks (session branch will drift until the next successful push)."` Clear `state.teammates.merger` + `state.waiting_for` atomically. Do NOT increment push_count (Push Step 7 was never reached — out of caution).
   - If PR is still `OPEN` → the PR merge did NOT land. Tell user: `"Resumed: last push did not complete (Merger crashed before PR merged). Session is intact. Run 'push' again to retry."` Clear `state.teammates.merger` + `state.waiting_for` atomically.
   - In either branch: do NOT try to reconstruct Merger's mid-flight Stage A/B/C state; the user drives the next action.
-- `waiting_for == "shutdown"` (legacy from old sessions) — Exit got past the push gate. Single-shot subagents from a prior process may be gone, but any live current-session ids must be closed, so just resume Exit Command from Step 7 (checkout dev + pull), Step 8 (branch cleanup if `unpushed==0 && push_count>0`), Step 9 (rm state), Step 10 (tell user). Tell user: `"Exit was interrupted after push. Resuming teardown."`
+- `waiting_for == "shutdown"` (legacy from old sessions) — Exit got past the push gate. Single-shot subagents from a prior process may be gone, but any live current-session ids must be closed, so just resume Exit Command from Step 7 (checkout `{base_branch}` + pull), Step 8 (branch cleanup if `unpushed==0 && push_count>0`), Step 9 (rm state), Step 10 (tell user). Tell user: `"Exit was interrupted after push. Resuming teardown."`
 
 - `waiting_for == "exit-finalize"` — Exit Step 2 was waiting on Dev's finalize file/report pass when the session stopped. First inspect the recent thread for a completed Dev report and close the Dev agent if present. Then check `git status --porcelain` and last commit message. If the worktree is still dirty, Lead performs the deterministic finalize commit from Exit Step 2. If the worktree is clean and the last commit is `chore(dev): finalize session ...`, treat it as an already-created finalize commit (legacy sessions may have reached this state), record its SHA, and continue exit from Step 3 (push gate). Tell user: `"Resumed exit from finalize step."` Then fall through to Step 3.
 
@@ -1804,7 +1881,7 @@ adapter/provider action.
 
 ### Enter Session
 
-Same as Phase 0, but skip Step 6 (no Dev spawn). Set `mode = "solo"`.
+Same as Phase 0, but skip Step 7 (no Dev spawn). Set `mode = "solo"`.
 
 ### Working Phase
 

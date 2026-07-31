@@ -23,17 +23,17 @@ Architecture: `DETECT -> SETUP -> CLASSIFY -> RESOLVE -> SEMANTIC-CHECK -> SMOKE
 |---|---|---|
 | **story → feat** | `--rebase` | Linear history, short-lived branch, no re-merge risk |
 | **feat → dev** | `--merge` | Preserves merge base, orphan recovery via conventional commits |
-| **session → dev (`bx-dev` default)** | `--squash` through PR when `flags.squash_on_push=true` | Public bx-dev sessions are short-lived ad-hoc integration branches. Default squash-on-push gives one clean dev commit per push while preserving the session branch for continued work. |
-| **session → dev (`bx-dev --no-sop`)** | `--merge` through PR | Opt-out mode preserves all per-task commits in the `dev` log as a merge commit. |
-| **session → dev (long-lived/non-bx policy)** | `--merge` | Long-lived branches need merge-base preservation; do not squash them. |
+| **session → configured base branch (`bx-dev` default)** | `--squash` through PR when `flags.squash_on_push=true` | Public bx-dev sessions are short-lived ad-hoc integration branches. Default squash-on-push gives one clean integration-branch commit per push while preserving the session branch for continued work. |
+| **session → configured base branch (`bx-dev --no-sop`)** | `--merge` through PR | Opt-out mode preserves all per-task commits in the configured base branch's log as a merge commit. |
+| **session → configured base branch (long-lived/non-bx policy)** | `--merge` | Long-lived branches need merge-base preservation; do not squash them. |
 | **dev → main** | `--merge` | Preserves merge base, production gate |
 | **main → release/*** (hotfix) | `cherry-pick` or `--merge` per Step 3-HF | Newer-first backport (see Step 3-HF) |
 
 **⛔ NEVER `--squash` between long-lived branches.** Squash merges do NOT update Git's merge base — subsequent merges use an outdated reference, causing phantom conflicts, silent commit loss, and files being "forgotten" as already integrated. Documented incidents: Linux kernel, Microsoft, Knight Capital. Mechanism: squash on `main` creates a new commit unrelated in the graph to `B1`; a later merge of `B2` (branched from `B1`) computes merge-base before squash, so all `B1` changes re-appear as "both sides edited the same lines" conflicts. See *Lessons* below.
 
 `bx-dev` squash-on-push is the documented exception because the source is a
-short-lived ad-hoc session branch and the workflow immediately syncs `dev` back
-into that session branch for continued work. If the session branch becomes a
+short-lived ad-hoc session branch and the workflow immediately syncs the
+configured base branch back into that session branch for continued work. If the session branch becomes a
 long-lived integration branch, use `--no-sop` / `--merge` instead.
 
 ## Conflict Taxonomy (10 Types)
