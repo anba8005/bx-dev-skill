@@ -209,6 +209,29 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn("external_plan_review_user", section)
                 self.assertIn("block", section.lower())
 
+    def test_new_task_gate_only_blocks_unresolved_plan_review_statuses(self):
+        task_loop = self.skill[self.skill.index("## Task Loop") :]
+        task_gate = task_loop[: task_loop.index("### Step 2: Spawn Dev")]
+        for text in (
+            "external_plan_review_run",
+            "`running` or `awaiting_user`",
+            "external_plan_reviewer",
+            "external_plan_review_user",
+            "terminal outcomes",
+            "non-gating history",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, task_gate)
+        self.assertIn(
+            "failed, or uncertain states block a new task",
+            task_gate,
+        )
+        self.assertNotIn(
+            "no unresolved `external_review_run` or\n"
+            "`external_plan_review_run`",
+            task_gate,
+        )
+
     def test_force_exit_closes_live_plan_reviewer_before_teardown(self):
         force_exit = self.skill[self.skill.index("### Force-exit escape hatch") :]
         force_exit = force_exit[: force_exit.index("---\n\n## Recovery")]

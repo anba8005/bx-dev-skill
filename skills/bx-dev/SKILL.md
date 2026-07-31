@@ -563,14 +563,19 @@ Previous tasks this session:
 {for each completed task: "- {description} (files: {file list})"}
 ```
 
-Before spawning, require no unresolved `external_review_run` or
-`external_plan_review_run`, record
+Before spawning, require no unresolved `external_review_run`. Its running,
+paused, failed, or uncertain states block a new task until the user explicitly
+resumes, retries, skips, or cancels it according to
+`docs/EXTERNAL-REVIEW.md`. An `external_plan_review_run` blocks a new task only
+while its status is `running` or `awaiting_user`, or while `waiting_for` is
+`external_plan_reviewer` or `external_plan_review_user`; its terminal outcomes
+are non-gating history as defined in `docs/EXTERNAL-PLAN-REVIEW.md`.
+
+Then record
 `base_sha=$(git rev-parse HEAD)`, the verbatim request, task number, and
 status `scouting` in `current_task` when plan approval is enabled, otherwise
 status `implementing`. This immutable base is the lower bound
-for any later external review. A run in running, paused, failed, or uncertain
-state blocks a new task until the user explicitly resumes, retries, skips, or
-cancels it according to `docs/EXTERNAL-REVIEW.md`.
+for any later external review.
 
 ### Step 2: Spawn Dev
 
