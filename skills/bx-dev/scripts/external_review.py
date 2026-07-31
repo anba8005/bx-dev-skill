@@ -553,6 +553,7 @@ def build_invocation(
     prompt: str,
     session_id: str | None,
     kimi_prompt_path: Path | None = None,
+    opencode_data_home: Path | None = None,
 ) -> Invocation:
     if config.agent == "claude":
         expected = session_id or str(uuid.uuid4())
@@ -596,6 +597,8 @@ def build_invocation(
             args += (session_id,)
         return Invocation((*prefix, *args, "-"), prompt, {}, session_id)
     if config.agent == "opencode":
+        if opencode_data_home is None:
+            raise ReviewError("INTERNAL_ERROR", "OpenCode data directory was not prepared")
         args = (
             "opencode",
             "run",
@@ -615,7 +618,12 @@ def build_invocation(
                 "OPENCODE_CONFIG_CONTENT": json.dumps(
                     {"permission": {"edit": "deny", "write": "deny"}},
                     separators=(",", ":"),
-                )
+                ),
+                # OpenCode otherwise writes logs and session data below
+                # $HOME/.local/share/opencode, which is not writable in the
+                # managed runtime. Keep data in this run's private artifact
+                # directory so a later --session resume uses the same store.
+                "XDG_DATA_HOME": str(opencode_data_home),
             },
             session_id,
         )
@@ -669,12 +677,47 @@ def invoke(invocation: Invocation, root: Path, agent: str) -> tuple[str, str]:
     except OSError as error:
         raise ReviewError(f"{agent.upper()}_FAILED", f"cannot run {agent}: {error}") from error
     if result.returncode:
-        diagnostic = " ".join((result.stderr or result.stdout).split())
+        diagnostic = _redact_diagnostic(result.stderr or result.stdout)
         raise ReviewError(
             f"{agent.upper()}_FAILED",
             diagnostic[:2000] or f"{agent} exited with {result.returncode}",
         )
     return parse_provider_output(agent, result.stdout, invocation.expected_session_id)
+
+
+def _redact_diagnostic(text: str) -> str:
+    """Preserve useful provider failures without returning credentials."""
+    diagnostic = " ".join(text.split())
+    diagnostic = re.sub(r"(?i)\b(bearer)\s+[^\s,;]+", r"\1 [REDACTED]", diagnostic)
+    diagnostic = re.sub(
+        r"(?i)\b(api[_-]?key|token|secret|password|authorization)\s*([=:])\s*[^\s,;]+",
+        r"\1\2[REDACTED]",
+        diagnostic,
+    )
+    return diagnostic
+
+
+def _opencode_data_home(root: Path, result_path: Path) -> Path:
+    """Return a private, durable XDG data home for one external-review run."""
+    # Result paths are conventionally .../<run-id>/turns/<turn>/result.json.
+    # Keeping the data at the run level allows the provider's --session resume
+    # to find its state without exposing writes outside .bx-dev.
+    artifact_root = (root / ".bx-dev").resolve()
+    relative = result_path.resolve().relative_to(artifact_root)
+    try:
+        review_index = relative.parts.index("external-review")
+        if review_index + 1 >= len(relative.parts):
+            raise IndexError
+    except (ValueError, IndexError):
+        run_directory = result_path.parent
+    else:
+        run_directory = artifact_root.joinpath(
+            *relative.parts[: review_index + 2]
+        )
+    directory = run_directory / "opencode-data"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(directory, 0o700)
+    return directory
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
@@ -727,7 +770,16 @@ def execute(request: Request, directory: Path) -> dict[str, Any]:
                 )
         else:
             provider_result = invoke(
-                build_invocation(config, prompt, request.session_id),
+                build_invocation(
+                    config,
+                    prompt,
+                    request.session_id,
+                    opencode_data_home=(
+                        _opencode_data_home(root, result_path)
+                        if config.agent == "opencode"
+                        else None
+                    ),
+                ),
                 root,
                 config.agent,
             )

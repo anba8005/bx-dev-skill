@@ -179,6 +179,18 @@ provider session; skip и cancel не принимают options. On-demand ко
 `--auto-approve`. При смене `--agent` пропущенные model/effort берутся из
 встроенных defaults нового CLI, а не из конфигурации предыдущего CLI.
 
+Обычные тесты никогда не вызывают provider. Для явного, потенциально платного
+end-to-end smoke-теста одного установленного и аутентифицированного CLI
+запустите:
+
+```text
+BX_DEV_LIVE_EXTERNAL_REVIEW=1 python3 skills/bx-dev/scripts/live_external_review_smoke.py --agent codex
+```
+
+Замените `codex` на один выбранный provider при необходимости. Harness создаёт
+временный Git-репозиторий, имеет ограниченный timeout и исключён из стандартного
+test discovery и CI. Подробности — в `skills/bx-dev/docs/EXTERNAL-REVIEW.md`.
+
 Никакой внешний трекер задач, внешний сервис памяти, мост обмена сообщениями или
 небандловый пакет шаблонов агентов не требуется.
 
