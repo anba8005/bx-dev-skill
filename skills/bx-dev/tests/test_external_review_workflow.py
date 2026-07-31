@@ -381,7 +381,8 @@ class WorkflowContractTests(unittest.TestCase):
             "before interpreting the adapter process status",
             "result_consumed",
             "process result arrives late or is lost",
-            "XDG_DATA_HOME",
+            "sandbox_permissions: require_escalated",
+            "host permission prompt",
             "Live CLI smoke test (manual, billable)",
         ):
             with self.subTest(text=text):

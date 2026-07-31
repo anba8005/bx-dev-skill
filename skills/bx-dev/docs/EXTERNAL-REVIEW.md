@@ -243,9 +243,15 @@ or fall back.
 
 Claude denies Edit/Write/NotebookEdit. Codex uses a read-only sandbox. Kimi
 uses the bundled read-only profile and a separate one-use private prompt file.
-OpenCode denies edit/write and uses a private, run-scoped `XDG_DATA_HOME`
-inside `.bx-dev/` so managed runtimes do not need to write
-`$HOME/.local/share/opencode`; that directory persists for `--session` resume.
+OpenCode denies edit/write. The persistent reviewer launches the adapter only
+through a host-terminal call with `sandbox_permissions: require_escalated`;
+the host permission prompt states that the user authorized external review of
+the committed diff, necessary read-only project/task context, prior finding
+dispositions, external CLI credentials, and persisted provider session state.
+This is the same execution boundary as the working `external-review` skill:
+the provider controls remain intact while the CLI may use its normal provider
+data home and session storage. If permission is denied, the review stops; the
+worker must not probe a provider from its managed sandbox or use a workaround.
 Provider launch diagnostics are redacted for credential-like values while
 retaining the provider and actionable failure text. Any repository mutation fails as
 `WORKTREE_MUTATED`; inability to prove the post-state fails as

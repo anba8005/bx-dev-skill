@@ -66,13 +66,20 @@ clear the nested slot. Never reuse a Dev.
    turn.
 3. Change intent to `in_progress`.
 4. Create a private one-use request directory outside the project (0700) and
-   JSON request (0600). Invoke:
+   JSON request (0600). Invoke the adapter through the host terminal with
+   `sandbox_permissions: require_escalated`; do not run it in the managed
+   worker sandbox. The host permission prompt is required and its concise
+   justification must say that the user authorized bx-dev external review and
+   identify the payload category: the committed code diff plus necessary
+   read-only project context, task/Scout/Dev/QA context, prior dispositions,
+   external CLI credentials, and persisted provider session state. Invoke:
 
    `python3 <adapter> --request-file <absolute-private-path>`
 
    Never pass the request through argv values, environment variables, shell
    interpolation, heredocs, or ordinary stdin. Never invoke a real provider in
-   tests.
+   tests. If host permission is denied, surface the denial and stop; do not
+   probe the external CLI in the workspace sandbox or attempt a workaround.
 5. After the adapter exits, and again during recovery, read the exact
    `intent.json.result_path` before interpreting the adapter process status.
    A complete atomic JSON result (`schema_version: 1` and `status: ok` or

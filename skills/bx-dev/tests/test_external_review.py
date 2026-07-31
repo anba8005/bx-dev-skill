@@ -219,10 +219,6 @@ if name == "kimi":
     prompt = pathlib.Path(arg[len(marker):]).read_text()
 if os.environ.get("FAKE_MUTATE"):
     pathlib.Path("mutated.txt").write_text("bad")
-if name == "opencode":
-    data_home = pathlib.Path(os.environ["XDG_DATA_HOME"])
-    (data_home / "opencode").mkdir(parents=True, exist_ok=True)
-    (data_home / "opencode" / "runtime.log").write_text("writable")
 pathlib.Path(os.environ["FAKE_CAPTURE"]).write_text(json.dumps({
     "name": name, "args": args, "prompt": prompt,
     "opencode": os.environ.get("OPENCODE_CONFIG_CONTENT"),
@@ -341,16 +337,7 @@ else:
                         {"permission": {"edit": "deny", "write": "deny"}},
                         json.loads(capture["opencode"]),
                     )
-                    data_home = Path(capture["opencode_data_home"])
-                    self.assertTrue(data_home.is_dir())
-                    self.assertTrue(
-                        data_home.resolve().is_relative_to((self.root / ".bx-dev").resolve()),
-                        f"unexpected OpenCode data home: {data_home}",
-                    )
-                    self.assertEqual(0o700, stat.S_IMODE(data_home.stat().st_mode))
-                    self.assertEqual(
-                        "writable", (data_home / "opencode" / "runtime.log").read_text()
-                    )
+                    self.assertIsNone(capture["opencode_data_home"])
                 if agent == "kimi":
                     self.assertEqual("high", capture["kimi_effort"])
                     self.assertNotIn("# bx-dev external code review", " ".join(capture["args"]))
