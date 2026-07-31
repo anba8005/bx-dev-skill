@@ -47,6 +47,16 @@ Common session commands:
   fail, `exit` aborts and leaves the session intact.
 - `set dev-server <url>` — record a running browser URL for QA when using
   `--careful`. It does not start the server.
+- `external review [--agent ...] [--model ...] [--effort ...]
+  [--auto-approve]` — run the optional external review for the current or most
+  recently completed task, even when the session was not started with the
+  feature flag.
+- `external review retry [--agent ...] [--model ...] [--effort ...]
+  [--auto-approve]` — explicitly retry a failed/uncertain run using a fresh
+  reviewer and provider session. An uncertain prior turn may already be billed.
+- `external review skip` — release a failed/uncertain external-review gate
+  without claiming convergence; `external review cancel` stops an active or
+  failed run. Both preserve existing commits and never reset working files.
 
 Supported flags:
 
@@ -67,6 +77,15 @@ Supported flags:
   squash merge on `push`.
 - `$bx-dev <topic> --sop` — accepted for backward compatibility only; squash is
   already the default.
+- `$bx-dev <topic> --external-review` — after each normal task commit and
+  initial QA, run a read-only review through an external agent CLI. External
+  review is team-mode only and is incompatible with `--solo`.
+- Add `--agent claude|codex|kimi|opencode`, `--model MODEL`, or
+  `--effort LEVEL` to select the external reviewer. These startup selectors
+  require `--external-review`; omitted values use bundled per-CLI defaults.
+- Add `--auto-approve` with `--external-review` to automatically apply only
+  independently confirmed fixes. Manual finding approval is the default, and
+  unattended review pauses before turn 11.
 
 `$bx-dev` messages are Codex prompts, not terminal commands. Run terminal
 commands only where the README explicitly shows shell snippets.
@@ -82,6 +101,8 @@ At a high level, `bx-dev`:
    unless `--solo` is used.
 5. Creates conventional commits for completed work. In team mode this happens
    per completed task; in `--solo` mode dirty work is committed when you `push`.
+   When external review is enabled, each approved remediation iteration gets
+   one additional conventional commit and the new head is reviewed again.
 6. On `push`, runs available checks, pushes the session branch, opens a PR to
    `dev`, and merges according to the skill workflow if the gates pass.
 7. On `exit`, tries to finish any pending work, push it through the same gates,
@@ -127,6 +148,21 @@ skills/bx-dev/skill-library/           Internal reusable support skills
 Optional QA and browser automation paths, such as `--careful`, may require
 additional local tooling in the target repository. For web UI QA, you start the
 dev server yourself; `bx-dev` only stores the URL for the QA phase.
+
+Optional external review requires at least one selected CLI (`claude`, `codex`,
+`kimi`, or `opencode`) to be installed and authenticated. The bundled default
+is Codex with model `gpt-5.6-sol` and effort `medium`; Claude, Kimi, and
+OpenCode have their own defaults in
+`skills/bx-dev/config/external-review-defaults.json`. Provider calls are
+read-only and run only inside a persistent reviewer subagent. Raw findings stay
+there; the main bx-dev Lead receives compact approval and commit requests.
+There is no provider fallback or automatic retry after an uncertain turn.
+Use `external review retry` explicitly, or resolve the gate with
+`external review skip` / `external review cancel`. A retry always starts a new
+provider session; skip and cancel take no options. On-demand commands are
+manual unless that exact command includes `--auto-approve`. If a command
+changes `--agent`, omitted model/effort values come from the newly selected
+CLI's bundled defaults instead of the previous CLI's configuration.
 
 No external issue tracker, external memory service, messaging bridge, or
 non-bundled agent template pack is required.
@@ -195,7 +231,11 @@ Run these checks before starting Codex:
 test -f "$CODEX_HOME/skills/bx-dev/SKILL.md"
 test -f "$CODEX_HOME/skills/bx-dev/docs/CODEX-ORCHESTRATION.md"
 test -f "$CODEX_HOME/skills/bx-dev/docs/MERGE-PROTOCOL.md"
+test -f "$CODEX_HOME/skills/bx-dev/docs/EXTERNAL-REVIEW.md"
 test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-merger.md"
+test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-external-reviewer.md"
+test -f "$CODEX_HOME/skills/bx-dev/scripts/external_review.py"
+test -f "$CODEX_HOME/skills/bx-dev/config/external-review-defaults.json"
 test -f "$CODEX_HOME/skills/bx-dev/skill-library/INDEX.md"
 test -f "$CODEX_HOME/skills/bx-dev/skill-library/architecture/ddd/SKILL.md"
 ```

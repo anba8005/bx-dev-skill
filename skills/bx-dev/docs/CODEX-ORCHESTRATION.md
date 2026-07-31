@@ -18,7 +18,7 @@ user requested it, for example `--solo`.
 |---|---|
 | `TeamCreate` / team name | Logical session state only; no Codex tool. |
 | `Task(... team_name=..., prompt=...)` | Natural-language spawn of a fresh Codex sub-agent with a role prompt and task brief. |
-| `SendMessage(to=..., message=...)` | `send_input` only when that exact Codex agent is still live/running; completed, closed, missing, or stale agents require spawning a fresh role with the full relevant context. |
+| `SendMessage(to=..., message=...)` | `send_message` only when that exact Codex agent is still live/running; completed, closed, missing, or stale agents require spawning a fresh role with the full relevant context. |
 | `WaitNextSendMessage` / "wait for SendMessage" | `wait_agent`. |
 | `TaskList` / `TaskUpdate` | Lead uses `update_plan`; workers include checklist/status in their final report. |
 | `shutdown_request` | `close_agent` after the final response, plus state cleanup. |
@@ -28,7 +28,7 @@ Do not attempt to call Claude-only tools. They are prose artifacts from the
 source plugin, not available tools in Codex. Public bx-codex instructions use
 natural-language spawn requests, for example "Spawn the QA subagent with the
 following input: ...". Lower-level names such as `spawn_agent`, `wait_agent`,
-`send_input`, and `close_agent` are runtime concepts, not literal syntax the
+`send_message`, and `close_agent` are runtime concepts, not literal syntax the
 public instructions require users or Lead to type.
 
 ## Lead Contract
@@ -43,7 +43,7 @@ Lead orchestrates and does not perform teammate work in team mode.
 - Lead does not implement code, perform semantic code review, or conduct
   acceptance QA in team mode.
 - Lead uses natural-language spawn requests to create role workers.
-- Lead uses `send_input` only for agents that are still live.
+- Lead uses `send_message` only for agents that are still live.
 - Lead uses `wait_agent` as the only wait primitive.
 - Lead uses `close_agent` after consuming every final response and then clears
   the logical role state.
@@ -70,11 +70,22 @@ final response is consumed, Lead must persist the report, call
 `close_agent(target=<agent_id>)`, set `status` to `"closed"`, and clear the
 matching `teammates.<role>` slot.
 
-**Hard lifecycle rule:** every sub-agent must be closed after its final
-response. No role is exempt. Dev, QA, reviewers, validators, mergers,
-operators, and analysts all follow the same sequence: `wait_agent` or consume a
-late final notification → persist the report → `close_agent(target=<agent_id>)`
-→ mark state closed → clear the teammate slot.
+**Hard lifecycle rule:** every sub-agent must be closed after its terminal
+final response. Dev, QA, reviewers, mergers, operators, and analysts all follow
+the same sequence: `wait_agent` or consume a late final notification → persist
+the report → `close_agent(target=<agent_id>)` → mark state closed → clear the
+teammate slot. The optional task-scoped `external_reviewer` is the only
+persistent-turn exception: `AWAITING_USER` and `COMMIT_REQUEST` are pauses, not
+terminal responses. Keep its exact id live across those pauses and close it
+immediately after `COMPLETE`, `FAILED`, or `CANCELLED`. See
+`EXTERNAL-REVIEW.md`.
+
+`FAILED` closes the persistent worker but does not complete the task: Lead
+retains `current_task` and the failed/uncertain run gate even though
+`waiting_for` is empty. Only the exact `external review retry|skip|cancel`
+commands in `EXTERNAL-REVIEW.md` resolve that state. Retry always spawns a
+fresh reviewer and starts a fresh provider session; it never resurrects the
+closed worker or automatically repeats an uncertain/billable turn.
 
 State files that already contain `teammates` remain valid, but bx-codex must add
 or maintain a `codex_agents` object for actual Codex runtime ids:
@@ -105,8 +116,28 @@ or maintain a `codex_agents` object for actual Codex runtime ids:
 If a completed, closed, missing, or stale agent needs more work, spawn a fresh
 agent with the relevant state/context instead of pretending the old panel is
 persistent. If a running live agent needs a correction before it has returned a
-final response, Lead may use `send_input` and then continue waiting for that
+final response, Lead may use `send_message` and then continue waiting for that
 same recorded `agent_id`.
+
+The explicit `external_reviewer` exception is genuinely persistent while its
+task workflow is active. Its `AWAITING_USER` and `COMMIT_REQUEST` pause
+envelopes travel through the live `send_message` channel; they are not final
+responses. The reviewer sends the compact envelope to Lead and stays alive in a
+`wait_agent` mailbox loop. Lead consumes the queued message, persists its
+run-scoped request id, and sends a matching `USER_RESPONSE` or `COMMIT_RESULT`
+back to that same live worker's recorded canonical task name with
+`send_message`. The reviewer receives Lead's canonical task name in its spawn
+brief and uses it as the target for worker-to-Lead messages; neither side
+guesses a target from a display label. Both sides wait again after timeouts.
+Only `COMPLETE`, `FAILED`, and `CANCELLED` are terminal final
+responses. The reviewer, not Lead, spawns and closes a fresh nested Dev for
+each approved batch. Lead never runs the external adapter, reads its raw
+finding artifacts, or performs their semantic assessment.
+
+If Lead is interrupted at a pause, it reconciles queued messages and the
+persisted `run_id`/`request_id` before waiting or replying. Exact duplicate
+correlated replies are idempotent; stale or mismatched replies leave the same
+pause active. Lead never respawns a still-live persistent reviewer.
 
 ## Spawn Policy
 
@@ -123,6 +154,8 @@ Use the Codex agent type that matches the role:
 | Test Failure Analyst | `worker` or `explorer` | Read-only. |
 | Merger | `worker` | Owns merge/rebase/PR operations only. |
 | Operator | `worker` | Communication only unless explicitly delegated. |
+| External Reviewer | `worker` | Persistent for one task; external-review artifacts only, project source read-only. |
+| External Review Dev | `worker` | Fresh per remediation batch; source edits/tests only, never Git commits. |
 
 Every spawned worker prompt must include:
 
@@ -183,9 +216,10 @@ the workflow from the next step.
 Only re-spawn the role when there is no final report and the worker still needs
 to run.
 
-Close is fire-and-forget from the workflow perspective:
+Close is fire-and-forget from the workflow perspective after a terminal role
+response:
 
-1. If useful, send a short final instruction to the live agent with `send_input`.
+1. If useful, send a short final instruction to the live agent with `send_message`.
 2. Call `close_agent`.
 3. Mark the role closed in `codex_agents`.
 4. Clear the logical teammate entry.
