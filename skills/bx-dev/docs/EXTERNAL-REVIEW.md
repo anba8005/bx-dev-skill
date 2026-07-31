@@ -4,6 +4,11 @@ This document defines bx-dev's project-owned optional external code-review
 workflow. It does not import, invoke, source, or share state with any separately
 installed `external-review` skill.
 
+The provider adapter is also used by the separate on-demand plan workflow in
+`EXTERNAL-PLAN-REVIEW.md`. An omitted `review_kind` (or explicit `code`) keeps
+this document's behavior unchanged; `review_kind:"plan"` selects only that
+document's prompt and workflow.
+
 ## User grammar
 
 Session startup:
@@ -227,7 +232,8 @@ The worker creates a private one-use request file outside the project and runs:
 python3 ../scripts/external_review.py --request-file /absolute/private/request.json
 ```
 
-The request contains version 1, selectors, original task/Scout/Dev/QA context,
+The request contains version 1, optional `review_kind` (default `code`),
+selectors, original task/Scout/Dev/QA context,
 data-minimized prior finding dispositions, task base/current head, optional
 provider session id, and an absolute result path under the session's
 external-review directory. The adapter consumes and deletes the request.

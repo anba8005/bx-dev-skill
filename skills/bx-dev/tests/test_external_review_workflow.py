@@ -19,8 +19,14 @@ class WorkflowContractTests(unittest.TestCase):
         cls.skill = (SKILL / "SKILL.md").read_text()
         cls.orchestration = (SKILL / "docs" / "CODEX-ORCHESTRATION.md").read_text()
         cls.protocol = (SKILL / "docs" / "EXTERNAL-REVIEW.md").read_text()
+        cls.plan_protocol = (
+            SKILL / "docs" / "EXTERNAL-PLAN-REVIEW.md"
+        ).read_text()
         cls.worker = (
             SKILL / "templates" / "agents" / "bx-dev-external-reviewer.md"
+        ).read_text()
+        cls.plan_worker = (
+            SKILL / "templates" / "agents" / "bx-dev-external-plan-reviewer.md"
         ).read_text()
         cls.merger = (
             SKILL / "templates" / "agents" / "bx-dev-merger.md"
@@ -38,13 +44,204 @@ class WorkflowContractTests(unittest.TestCase):
             "config/session-defaults.json",
             "config/kimi-review.md",
             "docs/EXTERNAL-REVIEW.md",
+            "docs/EXTERNAL-PLAN-REVIEW.md",
             "templates/agents/bx-dev-external-reviewer.md",
+            "templates/agents/bx-dev-external-plan-reviewer.md",
         ):
             with self.subTest(relative=relative):
                 self.assertTrue((SKILL / relative).is_file())
         combined = self.skill + self.protocol + self.worker
         self.assertNotIn("/.codex/skills/external-review", combined)
         self.assertNotIn("import external_review", combined)
+
+    def test_external_plan_review_is_exact_on_demand_approval_pause_command(self):
+        combined = self.skill + self.plan_protocol
+        for text in (
+            "external plan review [--agent claude|codex|kimi|opencode]",
+            "[--model MODEL] [--effort LEVEL] [--auto-approve]",
+            'current_task.status == "awaiting_plan_approval"',
+            "plan_approve == true",
+            "before SCOUT",
+            "after implementation",
+            "one-shot",
+            "never sets a session flag",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, combined)
+
+    def test_plan_review_has_isolated_persistent_roles_and_no_commit_loop(self):
+        combined = self.skill + self.plan_protocol + self.plan_worker
+        for text in (
+            "external_plan_reviewer",
+            "external_plan_review_dev",
+            "external_plan_review_run",
+            'review_kind:"plan"',
+            "MODE: SCOUT_ONLY",
+            "complete replacement",
+            "ordinary explicit plan-approval pause",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, combined)
+        self.assertIn("no commit handshake", self.plan_protocol)
+        self.assertIn("Never run QA", self.plan_worker)
+
+    def test_plan_auto_mode_never_approves_implementation_and_caps_turns(self):
+        combined = self.skill + self.plan_protocol + self.plan_worker
+        self.assertIn("only independently verified `fix`", combined)
+        self.assertIn("Before automatic provider turn 11", combined)
+        self.assertIn("separate explicit `go`", combined)
+        self.assertIn("never start implementation", combined)
+
+    def test_plan_rejected_findings_are_carried_and_deduplicated_within_run(self):
+        combined = self.plan_protocol + self.plan_worker
+        for text in (
+            "rejected_by_user",
+            "rejected_by_verifier",
+            "fingerprint",
+            "supplies the minimized ledger",
+            "materially new evidence",
+            "scoped to the current run",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, combined)
+
+    def test_plan_failure_preserves_latest_report_without_automatic_retry(self):
+        combined = self.skill + self.plan_protocol + self.plan_worker
+        for text in (
+            "latest valid `brief.md`",
+            "uncertain_external_turn",
+            "may already have been billed",
+            "no automatic retry",
+            "new explicit command",
+            "Consume a complete durable result once",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, combined)
+
+    def test_revised_plan_digest_allows_second_independent_manual_review(self):
+        for content in (self.skill, self.plan_protocol, self.plan_worker):
+            with self.subTest(document=content[:40]):
+                self.assertIn(
+                    "external_plan_review_run.brief_digest", content
+                )
+                self.assertIn("current_task.brief_digest", content)
+
+        self.assertIn(
+            "together in one atomic state transition", self.skill
+        )
+        self.assertIn("must never be updated separately", self.plan_protocol)
+        self.assertIn(
+            "Do not update those digest fields separately", self.plan_worker
+        )
+        self.assertIn("second independent", self.skill)
+        self.assertIn("manual `external plan review`", self.skill)
+        self.assertIn("second independent", self.plan_protocol)
+        self.assertIn("manual `external plan review`", self.plan_protocol)
+        self.assertIn(
+            '"revisions": 0, "brief_digest": .current_task.brief_digest',
+            self.skill,
+        )
+
+    def test_recovery_reconciles_both_revised_plan_digests_atomically(self):
+        recovery = self.skill[self.skill.index("## Recovery") :]
+        for content in (recovery, self.plan_protocol, self.plan_worker):
+            with self.subTest(document=content[:40]):
+                self.assertIn(
+                    "external_plan_review_run.brief_digest", content
+                )
+                self.assertIn("current_task.brief_digest", content)
+                self.assertIn("atomic", content)
+
+    def test_unavailable_plan_reviewer_recovers_saved_approval_pause_artifact_first(
+        self,
+    ):
+        recovery = self.skill[self.skill.index("## Recovery") :]
+        combined = recovery + self.plan_protocol + self.plan_worker
+        for text in (
+            "RECOVERY_MODE: ARTIFACT_FIRST",
+            "saved `AWAITING_USER`",
+            "saved `USER_RESPONSE`",
+            "without a provider call",
+            "external-plan-reviewer-recovery",
+            ".teammates.external_plan_reviewer = $name",
+            '"role": "external_plan_reviewer", "status": "running"',
+            '.waiting_for = "external_plan_reviewer"',
+            "before calling `wait_agent`",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, combined)
+
+        self.assertIn("pending_user_response", self.skill)
+        self.assertIn(
+            "same run id, selectors, state path, and artifact directory",
+            combined,
+        )
+        self.assertIn("not merely timed out", combined)
+
+    def test_unavailable_plan_reviewer_consumes_complete_result_before_provider(
+        self,
+    ):
+        recovery = self.skill[self.skill.index("## Recovery") :]
+        combined = recovery + self.plan_protocol + self.plan_worker
+        for text in (
+            "complete unused result",
+            "exact durable `intent.json.result_path`",
+            "must not invoke the provider",
+            "completed revision artifact",
+            "future external turn is actually required",
+            "same provider session metadata",
+            "`in_progress` intent without a complete result",
+            "`uncertain_external_turn`",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, combined)
+
+    def test_active_plan_review_blocks_push_and_normal_exit(self):
+        push = self.skill[self.skill.index("## Push Command") :]
+        push = push[: push.index("## Exit Command")]
+        normal_exit = self.skill[self.skill.index("## Exit Command") :]
+        normal_exit = normal_exit[: normal_exit.index("### Force-exit escape hatch")]
+        for section in (push, normal_exit):
+            with self.subTest(section=section[:20]):
+                self.assertIn("external_plan_review_run", section)
+                self.assertIn("`running` or `awaiting_user`", section)
+                self.assertIn("external_plan_reviewer", section)
+                self.assertIn("external_plan_review_user", section)
+                self.assertIn("block", section.lower())
+
+    def test_new_task_gate_only_blocks_unresolved_plan_review_statuses(self):
+        task_loop = self.skill[self.skill.index("## Task Loop") :]
+        task_gate = task_loop[: task_loop.index("### Step 2: Spawn Dev")]
+        for text in (
+            "external_plan_review_run",
+            "`running` or `awaiting_user`",
+            "external_plan_reviewer",
+            "external_plan_review_user",
+            "terminal outcomes",
+            "non-gating history",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, task_gate)
+        self.assertIn(
+            "failed, or uncertain states block a new task",
+            task_gate,
+        )
+        self.assertNotIn(
+            "no unresolved `external_review_run` or\n"
+            "`external_plan_review_run`",
+            task_gate,
+        )
+
+    def test_force_exit_closes_live_plan_reviewer_before_teardown(self):
+        force_exit = self.skill[self.skill.index("### Force-exit escape hatch") :]
+        force_exit = force_exit[: force_exit.index("---\n\n## Recovery")]
+        close = force_exit.index("close_agent(target=<agent_id>)")
+        teardown = force_exit.index("Run Steps 4-9 directly")
+        self.assertLess(close, teardown)
+        self.assertIn("codex_agents.external_plan_reviewer.agent_id", force_exit)
+        self.assertIn("teammates.external_plan_reviewer", force_exit)
+        self.assertIn("teammates.external_plan_review_dev", force_exit)
+        self.assertIn("state deletion", force_exit)
 
     def test_base_branch_is_configurable_and_persisted_for_all_git_workflows(
         self,
@@ -643,6 +840,7 @@ class WorkflowContractTests(unittest.TestCase):
                 "--auto-approve",
             ):
                 self.assertIn(text, content)
+            self.assertIn("external plan review", content)
 
 
 if __name__ == "__main__":

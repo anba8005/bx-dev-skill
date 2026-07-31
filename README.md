@@ -49,6 +49,10 @@ Common session commands:
   fail, `exit` aborts and leaves the session intact.
 - `set dev-server <url>` — record a running browser URL for QA when using
   `--careful`. It does not start the server.
+- `external plan review [--agent ...] [--model ...] [--effort ...]
+  [--auto-approve]` — at the Scout Report approval pause, run one external
+  review/fix loop for that plan. Auto approval applies only verified plan
+  corrections; a separate `go` is still required before implementation.
 - `external review [--agent ...] [--model ...] [--effort ...]
   [--auto-approve]` — run the optional external review for the current or most
   recently completed task, even when the session was not started with the
@@ -174,6 +178,14 @@ manual unless that exact command includes `--auto-approve`. If a command
 changes `--agent`, omitted model/effort values come from the newly selected
 CLI's bundled defaults instead of the previous CLI's configuration.
 
+The same installed CLIs support one-shot `external plan review` at the normal
+team-mode Scout approval pause. It has no startup flag and does not enable
+future reviews. Approved findings produce a complete revised Scout Report and
+are re-reviewed in the same provider session; rejected-by-user and
+rejected-by-verifier dispositions are carried into later turns of that run to
+prevent unsupported repeats. The latest valid plan is preserved on failure,
+and implementation always waits for an explicit `go`.
+
 Default tests never call a provider. For an explicit, potentially billable
 end-to-end smoke test of one installed and authenticated CLI, run:
 
@@ -254,8 +266,10 @@ test -f "$CODEX_HOME/skills/bx-dev/SKILL.md"
 test -f "$CODEX_HOME/skills/bx-dev/docs/CODEX-ORCHESTRATION.md"
 test -f "$CODEX_HOME/skills/bx-dev/docs/MERGE-PROTOCOL.md"
 test -f "$CODEX_HOME/skills/bx-dev/docs/EXTERNAL-REVIEW.md"
+test -f "$CODEX_HOME/skills/bx-dev/docs/EXTERNAL-PLAN-REVIEW.md"
 test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-merger.md"
 test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-external-reviewer.md"
+test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-external-plan-reviewer.md"
 test -f "$CODEX_HOME/skills/bx-dev/scripts/external_review.py"
 test -f "$CODEX_HOME/skills/bx-dev/config/external-review-defaults.json"
 test -f "$CODEX_HOME/skills/bx-dev/config/session-defaults.json"
@@ -297,9 +311,9 @@ included so `bx-dev` can point agents at reusable workflows without relying on
 private local files. They are internal to this public `bx-dev` bundle unless
 you intentionally reuse them elsewhere.
 
-Most `bx-dev` role prompts are inline in `skills/bx-dev/SKILL.md`. The only
-extra subagent prompt template is
-`skills/bx-dev/templates/agents/bx-dev-merger.md`.
+Most `bx-dev` role prompts are inline in `skills/bx-dev/SKILL.md`. Bundled
+templates cover the Merger, external code reviewer, and external plan reviewer
+under `skills/bx-dev/templates/agents/`.
 
 ## Skill Library
 

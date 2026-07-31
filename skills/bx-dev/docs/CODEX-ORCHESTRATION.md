@@ -74,11 +74,12 @@ matching `teammates.<role>` slot.
 final response. Dev, QA, reviewers, mergers, operators, and analysts all follow
 the same sequence: `wait_agent` or consume a late final notification → persist
 the report → `close_agent(target=<agent_id>)` → mark state closed → clear the
-teammate slot. The optional task-scoped `external_reviewer` is the only
-persistent-turn exception: `AWAITING_USER` and `COMMIT_REQUEST` are pauses, not
-terminal responses. Keep its exact id live across those pauses and close it
+teammate slot. The optional task-scoped `external_reviewer` and
+`external_plan_reviewer` are the persistent-turn exceptions. Their
+`AWAITING_USER` (and code review's `COMMIT_REQUEST`) messages are pauses, not
+terminal responses. Keep the exact id live across those pauses and close it
 immediately after `COMPLETE`, `FAILED`, or `CANCELLED`. See
-`EXTERNAL-REVIEW.md`.
+`EXTERNAL-REVIEW.md` and `EXTERNAL-PLAN-REVIEW.md`.
 
 `FAILED` closes the persistent worker but does not complete the task: Lead
 retains `current_task` and the failed/uncertain run gate even though
@@ -139,6 +140,27 @@ persisted `run_id`/`request_id` before waiting or replying. Exact duplicate
 correlated replies are idempotent; stale or mismatched replies leave the same
 pause active. Lead never respawns a still-live persistent reviewer.
 
+The plan reviewer uses the same live correlated mailbox but has no commit
+handshake. It owns an isolated `external_plan_review_run`, launches the adapter
+with `review_kind:"plan"`, and spawns a fresh SCOUT_ONLY Dev for each approved
+revision batch. It may atomically replace only the current Scout Report after
+structure/digest verification; it cannot edit source or approve implementation.
+Completion returns Lead to the ordinary explicit plan-approval pause.
+
+If runtime inspection proves that the persistent plan reviewer is unavailable — not
+merely timed out — Lead must not take over raw-artifact interpretation. Lead
+spawns one fresh worker from the same plan-review template with
+`RECOVERY_MODE: ARTIFACT_FIRST`, the same run id, selectors, state path, and artifact directory,
+and the recorded provider-session metadata. After spawn returns, Lead records
+the replacement id, running role, logical recovery name, prior id, and
+`waiting_for="external_plan_reviewer"` atomically before calling `wait_agent`.
+The recovery worker first replays a saved `AWAITING_USER` pause or consumes its
+saved `USER_RESPONSE`, consumes a complete unused result, and reconciles any
+completed revision artifact, all without a provider call. It must not invoke
+the provider until a future external turn is actually required; only then may
+it reuse the same provider session metadata. An `in_progress` intent without a
+complete result is uncertain and is never retried automatically.
+
 ## Spawn Policy
 
 Use the Codex agent type that matches the role:
@@ -156,6 +178,8 @@ Use the Codex agent type that matches the role:
 | Operator | `worker` | Communication only unless explicitly delegated. |
 | External Reviewer | `worker` | Persistent for one task; external-review artifacts only, project source read-only. |
 | External Review Dev | `worker` | Fresh per remediation batch; source edits/tests only, never Git commits. |
+| External Plan Reviewer | `worker` | Persistent for one command; private plan-review artifacts and verified Scout replacement only. |
+| External Plan Review Dev | `worker` | Fresh per revision batch; returns a full Scout Report and edits no files. |
 
 Every spawned worker prompt must include:
 

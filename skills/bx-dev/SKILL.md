@@ -36,11 +36,11 @@ Runtime mapping:
 Keep `teammates` as logical role labels if existing state uses it, but store
 real Codex ids under `codex_agents.{role}.agent_id`.
 
-The only persistent role is the optional, task-scoped `external_reviewer`.
-It remains live across approval and commit pauses and is closed only after a
-compact terminal envelope. Its exception and nested fresh-Dev contract are
-defined in `docs/EXTERNAL-REVIEW.md` and
-`templates/agents/bx-dev-external-reviewer.md`.
+The persistent roles are the optional, task-scoped `external_reviewer` and
+`external_plan_reviewer`. They remain live across their correlated pauses and
+are closed only after a compact terminal envelope. Their exceptions and nested
+fresh-Dev contracts are defined in `docs/EXTERNAL-REVIEW.md`,
+`docs/EXTERNAL-PLAN-REVIEW.md`, and their templates.
 
 You are **Lead**. Orchestrator. In team mode, you do NOT implement code,
 perform semantic code review, or conduct acceptance QA. You MAY run
@@ -85,7 +85,9 @@ State JSON shape:
     "qa": null,
     "merger": null,
     "external_reviewer": null,
-    "external_review_dev": null
+    "external_review_dev": null,
+    "external_plan_reviewer": null,
+    "external_plan_review_dev": null
   },
   "codex_agents": {
     "dev": {
@@ -115,6 +117,7 @@ State JSON shape:
   "current_task": null,
   "last_task": null,
   "external_review_run": null,
+  "external_plan_review_run": null,
   "dev_server_url": "",
   "completed_tasks": []
 }
@@ -159,7 +162,7 @@ Exceptions:
 
 ## Rules
 
-1. **Single-shot subagents only (when not --solo).** Every teammate is a fresh spawn via natural language ("Spawn the <name> subagent with the following input: ..."). There is no team registration or `team_name`. The sole exception is the task-scoped persistent `external_reviewer` defined in `docs/EXTERNAL-REVIEW.md`; every Dev it spawns remains fresh and single-shot.
+1. **Single-shot subagents only (when not --solo).** Every teammate is a fresh spawn via natural language ("Spawn the <name> subagent with the following input: ..."). There is no team registration or `team_name`. The task-scoped persistent exceptions are `external_reviewer` and `external_plan_reviewer`; every Dev either one spawns remains fresh and single-shot.
 2. **Lead does not implement or judge teammate work.** Lead may do file reads,
    subagent orchestration (natural-language spawn), git status/log/add/commit/push,
    deterministic test/lint/build/smoke gates, branch/PR probes, and shell
@@ -174,13 +177,13 @@ Exceptions:
    ```bash
    jq '.waiting_for = "<role>"' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
    ```
-   Where `<role>` is `"dev"`, `"reviewers"`, `"qa"`, `"merger"` (waiting on Merger subagent during Push Step 5 or Step 6 — team mode only), `"external_reviewer"`, `"external_review_user"`, `"external_review_commit"`, `"exit-finalize"` (waiting on Dev's finalize file/report pass in Exit Step 2), or `"exit-kill"` (waiting on Dev's background-kill report in Exit Step 4). Clear it with `""` when the role reaches its routing point.
+   Where `<role>` is `"dev"`, `"reviewers"`, `"qa"`, `"merger"` (waiting on Merger subagent during Push Step 5 or Step 6 — team mode only), `"external_reviewer"`, `"external_review_user"`, `"external_review_commit"`, `"external_plan_reviewer"`, `"external_plan_review_user"`, `"exit-finalize"` (waiting on Dev's finalize file/report pass in Exit Step 2), or `"exit-kill"` (waiting on Dev's background-kill report in Exit Step 4). Clear it with `""` when the role reaches its routing point.
 
 9. **Close every subagent after final response.** This applies to Dev, QA,
    reviewers, Merger, and any exit/finalize helper. The sequence is always:
    consume final response → persist report/state → `close_agent(target=<agent_id>)`
    → set `codex_agents.<role>.status = "closed"` → clear `teammates.<role>`.
-   An `external_reviewer` pause envelope is not terminal: keep that exact agent
+   An `external_reviewer` or `external_plan_reviewer` pause envelope is not terminal: keep that exact agent
    live and deliver only a matching `USER_RESPONSE` or `COMMIT_RESULT`. Close it
    immediately after `COMPLETE`, `FAILED`, or `CANCELLED`.
 
@@ -517,8 +520,8 @@ jq -n \
     "topic": $topic,
     "team_name": $team_name,
     "mode": $mode,
-    "teammates": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null},
-    "codex_agents": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null},
+    "teammates": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null, "external_plan_reviewer": null, "external_plan_review_dev": null},
+    "codex_agents": {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null, "external_plan_reviewer": null, "external_plan_review_dev": null},
     "waiting_for": "",
     "task_count": 0,
     "push_count": 0,
@@ -527,6 +530,7 @@ jq -n \
     "current_task": null,
     "last_task": null,
     "external_review_run": null,
+    "external_plan_review_run": null,
     "dev_server_url": $dev_server_url,
     "completed_tasks": []
   }' > ".bx-dev/${SESSION_ID}/state.json"
@@ -559,12 +563,19 @@ Previous tasks this session:
 {for each completed task: "- {description} (files: {file list})"}
 ```
 
-Before spawning, require no unresolved `external_review_run`, record
+Before spawning, require no unresolved `external_review_run`. Its running,
+paused, failed, or uncertain states block a new task until the user explicitly
+resumes, retries, skips, or cancels it according to
+`docs/EXTERNAL-REVIEW.md`. An `external_plan_review_run` blocks a new task only
+while its status is `running` or `awaiting_user`, or while `waiting_for` is
+`external_plan_reviewer` or `external_plan_review_user`; its terminal outcomes
+are non-gating history as defined in `docs/EXTERNAL-PLAN-REVIEW.md`.
+
+Then record
 `base_sha=$(git rev-parse HEAD)`, the verbatim request, task number, and
-status `implementing` in `current_task`. This immutable base is the lower bound
-for any later external review. A run in running, paused, failed, or uncertain
-state blocks a new task until the user explicitly resumes, retries, skips, or
-cancels it according to `docs/EXTERNAL-REVIEW.md`.
+status `scouting` in `current_task` when plan approval is enabled, otherwise
+status `implementing`. This immutable base is the lower bound
+for any later external review.
 
 ### Step 2: Spawn Dev
 
@@ -599,6 +610,10 @@ When the final response is received, persist the Scout Report section to `.bx-de
 jq '.waiting_for = "" | .teammates.dev = null | .codex_agents.dev.status = "closed"' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
 ```
 
+For a completed `MODE: SCOUT_ONLY` response, atomically set
+`current_task.status="awaiting_plan_approval"` and store the SHA-256 digest of
+the installed `brief.md`. For `MODE: IMPLEMENT`, keep status `implementing`.
+
 ### Step 4: Lead handles Scout Report
 
 **If `flags.plan_approve == true` (default):**
@@ -609,6 +624,12 @@ report_path="$(pwd)/.bx-dev/<session-id>/brief.md"
 `[Open Scout Report](${report_path})`
 - User says OK/go/proceed -> spawn a fresh Dev in `MODE: IMPLEMENT` with the approved Scout Report and original task included, using the Dev spawn lifecycle transaction. Go back to Step 3.
 - User says "no, do it differently" / provides corrections -> spawn a fresh Dev in `MODE: SCOUT_ONLY` with the corrections included, using the Dev spawn lifecycle transaction. Go back to Step 3.
+
+Before the implementation spawn, atomically change
+`current_task.status="implementing"`. Before a corrected SCOUT_ONLY spawn,
+atomically change it to `"scouting"`. The user may instead invoke the exact
+`external plan review` command below while the status remains
+`awaiting_plan_approval`.
 
 **If `flags.plan_approve == false` (`--no-plan-approve`):**
 There is no second message to Dev. The same `MODE: IMPLEMENT` spawn already performed SCOUT, implemented, verified, returned final response, and was closed.
@@ -1064,6 +1085,116 @@ Tell user: "Task done. [{N} reviewers, {M} issues found/fixed]. {task_count} tas
 
 ---
 
+## External Plan Review Command
+
+Recognize exactly:
+
+```text
+external plan review [--agent claude|codex|kimi|opencode]
+                     [--model MODEL] [--effort LEVEL] [--auto-approve]
+```
+
+This command is one-shot and manual: it never sets a session flag or enables
+review for later plans. Read and follow `docs/EXTERNAL-PLAN-REVIEW.md`
+completely before acting. Strictly reject unknown/duplicate options, missing
+values, unsafe selectors, or invalid Kimi effort. Resolve selectors using the
+same agent-switch rule as external code review: omitted agent inherits the
+session tuple; the same explicit agent retains inherited model/effort; changing
+agent resets omitted model/effort to that provider's bundled defaults. The run
+is manual unless this exact command includes `--auto-approve`.
+
+Require all of these gates before spawning anything:
+
+- `mode == "team"` and `flags.plan_approve == true`;
+- `current_task.status == "awaiting_plan_approval"`;
+- a complete `.bx-dev/<session-id>/brief.md` and matching persisted digest;
+- no live Dev and no unresolved `external_review_run` or
+  `external_plan_review_run`;
+- clean source/index/HEAD outside the reserved `.bx-dev/` tree.
+
+Thus reject the command in solo mode, under `--no-plan-approve`, before SCOUT,
+after implementation starts, or during any external review. If the previous
+plan run ended `uncertain_external_turn`, warn that its provider turn may
+already have been billed; only this new explicit command authorizes a new run.
+
+Create a new run id and an empty run-scoped rejection ledger. Spawn one
+persistent worker named `bx-dev-external-plan-reviewer` from
+`templates/agents/bx-dev-external-plan-reviewer.md`, supplying the original
+task, absolute state/session/brief/artifact paths, current HEAD, resolved
+selectors, auto flag, and Lead's canonical task name. Persist before waiting:
+
+```bash
+jq --arg id "<agent_id>" --arg task_name "<canonical-task-name>" --arg run "<run-id>" \
+  '.teammates.external_plan_reviewer = "external-plan-reviewer"
+   | .codex_agents.external_plan_reviewer = {"agent_id": $id, "task_name": $task_name, "role": "external_plan_reviewer", "status": "running"}
+   | .external_plan_review_run = {
+       "run_id": $run, "status": "running", "phase": "external_turn",
+       "task": .current_task.task_number,
+       "agent": "<agent>", "model": "<model>", "effort": "<effort>",
+       "selector_sources": {"agent":"<command|session|bundled>", "model":"<command|inherited|bundled>", "effort":"<command|inherited|bundled>"},
+       "auto_approve": <true|false>, "provider_session_id": null,
+       "request_id": null, "pending_user_response": null,
+       "iterations": 0, "automatic_turns": 0,
+       "revisions": 0, "brief_digest": .current_task.brief_digest,
+       "artifact_dir": "<relative-artifact-dir>"
+     }
+   | .waiting_for = "external_plan_reviewer"' \
+  .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp &&
+  mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
+```
+
+Wait on that exact agent id and route only compact envelopes:
+
+- `AWAITING_USER`: persist the correlated request and compact items, set run
+  status `awaiting_user`, phase `approval`, and
+  `waiting_for="external_plan_review_user"`; show the question and relay the
+  user's verbatim answer as a matching `USER_RESPONSE` through `send_message`.
+  Before sending, atomically persist that exact compact response as
+  `external_plan_review_run.pending_user_response`; clear it only after the
+  reviewer durably acknowledges the request by advancing the phase or reaching
+  a terminal outcome. Keep the same reviewer live and wait again. Findings
+  rejected by the user or verifier remain in its run-scoped minimized
+  disposition ledger as
+  `rejected_by_user` or `rejected_by_verifier` and are supplied on later turns.
+- `COMPLETE`: require the reported final brief digest to match `brief.md`,
+  `external_plan_review_run.brief_digest`, and `current_task.brief_digest`;
+  persist the compact outcome, close the reviewer, mark it closed, clear both
+  plan role slots and `waiting_for`, then display the complete current Scout
+  Report and return to the ordinary explicit plan-approval pause. This updated
+  `current_task.brief_digest` is the gate and seed for a second independent
+  manual `external plan review`. `--auto-approve` must never start implementation;
+  a later user `go` is still required.
+- `FAILED` or `CANCELLED`: persist the compact terminal status, close the
+  reviewer, mark both plan roles closed, clear `waiting_for`, preserve the
+  latest valid `brief.md`, display it, and return to ordinary plan approval.
+  There is no automatic retry, fallback, or plan-review retry command.
+
+The worker alone runs the adapter with `review_kind:"plan"`, verifies raw
+findings, maintains same-provider continuity and durable artifacts, and spawns
+a **fresh** nested Dev in MODE: SCOUT_ONLY semantics for each approved batch.
+The nested Dev returns a full replacement report and edits no files. The worker
+atomically installs only a structurally valid, digest-verified report. It never
+edits source, stages, commits, starts implementation, runs QA, or invokes the
+built-in code reviewers. Exact `No findings.` converges; auto mode applies only
+verified fixes and pauses before automatic provider turn 11.
+
+On recovery, reconcile a live plan reviewer and queued correlated pause before
+spawning. If the recorded worker is proven unavailable, spawn one fresh
+artifact-first recovery plan reviewer as specified in the Recovery matrix; Lead
+must not read raw findings or make semantic decisions. That worker consumes a
+complete durable result once before interpreting a lost process result. Missing
+output for an `in_progress` intent is uncertain and is never retried
+automatically. Reuse an already installed matching revision digest; when
+accepting it as authoritative, update
+`external_plan_review_run.brief_digest` and `current_task.brief_digest`
+together in one atomic state transition. Never duplicate a provider turn or
+plan revision.
+
+Recovery-worker invariant: Consume a complete durable result once, without
+delegating its interpretation to Lead.
+
+---
+
 ## External Review Command
 
 Recognize exactly:
@@ -1229,6 +1360,13 @@ Before Step 1, inspect `external_review_run`. A running, user-paused,
 commit-paused, cancelling, failed, or `uncertain_external_turn` run blocks push. Ask the
 user to resume it or use the exact applicable command: `external review retry`,
 `external review skip`, or `external review cancel`; never bypass it implicitly.
+
+Also inspect `external_plan_review_run` and `waiting_for`. Block push while the
+plan run status is exactly `running` or `awaiting_user`, or while `waiting_for`
+is `external_plan_reviewer` or `external_plan_review_user`. Tell the user to
+finish the live plan-review turn (or use explicit `exit!` / `force exit` to
+abandon the session). Do not push or otherwise move HEAD while the persistent
+plan reviewer is active or paused.
 
 ### Step 1: Check changes to push
 
@@ -1506,8 +1644,12 @@ When user says `exit`, `done`, `end`, or similar.
 **Ordering rule:** reversible actions first (commit), then the make-or-break gate (push), then irreversible cleanup (kill background, shutdown, delete branch, rm state). If the push gate fails, STOP and leave the session fully workable — do NOT proceed to shutdown.
 
 Before Step 1, an unresolved external-review run blocks normal exit exactly as
-it blocks push/new tasks. `exit!`/`force exit` remains the only destructive
-escape hatch and must close any live external reviewer before resetting work.
+it blocks push/new tasks. A plan review also blocks normal exit while
+`external_plan_review_run.status` is exactly `running` or `awaiting_user`, or
+while `waiting_for` is `external_plan_reviewer` or
+`external_plan_review_user`. `exit!`/`force exit` remains the only destructive
+escape hatch and must close any live code or plan external reviewer before
+resetting work or deleting session state.
 
 **Abort semantics:** any failure in Steps 2 or 3 aborts the exit. Steps 4+ are never reached. If Step 2 created a finalize commit, that commit remains on the session branch; abort does not automatically roll it back. Tell the user they can undo only that finalize commit with `git reset --soft HEAD~1` if they want the changes staged again before the next push.
 
@@ -1645,7 +1787,7 @@ non-null Codex agent closed, then clear logical state:
 
 ```bash
 jq '.codex_agents |= with_entries(if (.value | type) == "object" then .value.status = "closed" else . end)
-    | .teammates = {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null}
+    | .teammates = {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null, "external_plan_reviewer": null, "external_plan_review_dev": null}
     | .waiting_for = ""
     | .lead_session_id = ""' \
   .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && \
@@ -1682,6 +1824,8 @@ Edge case: `push_count == 0` means the user never pushed anything and had nothin
 ```bash
 find .bx-dev/<session-id>/external-review -type f -delete 2>/dev/null
 find .bx-dev/<session-id>/external-review -depth -type d -empty -delete 2>/dev/null
+find .bx-dev/<session-id>/external-plan-review -type f -delete 2>/dev/null
+find .bx-dev/<session-id>/external-plan-review -depth -type d -empty -delete 2>/dev/null
 rm -f .bx-dev/<session-id>/state.json
 rm -f .bx-dev/<session-id>/brief.md
 rm -f .bx-dev/<session-id>/context.md
@@ -1717,6 +1861,13 @@ jq '.waiting_for = ""' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/st
 
 If the user really wants to abandon everything without pushing (e.g., experimental session they want to throw away), they say `exit!` or `force exit`:
 - Skip Steps 2 and 3 entirely.
+- Before Step 4, if `codex_agents.external_plan_reviewer.agent_id` is live,
+  call `close_agent(target=<agent_id>)`. Then atomically mark that Codex role
+  `closed`, clear `teammates.external_plan_reviewer` and
+  `teammates.external_plan_review_dev`, and clear a plan-review `waiting_for`
+  value. Do this before any background-process teardown, state deletion, or
+  worktree reset; do not leave the persistent plan reviewer using deleted
+  session artifacts.
 - Run Steps 4-9 directly.
 - Tell user: `"Force exit: {unpushed} unpushed commit(s) and {dirty count} uncommitted change(s) were DISCARDED. Session branch {session_branch} deleted."`
 - Before Step 7, read `base_branch` from state; if it is missing, STOP rather than selecting a fallback. If dirty or unpushed: `git reset --hard "origin/${base_branch}" && git clean -fd` to strip local work. This is destructive — only on explicit `exit!` / `force exit`.
@@ -1765,7 +1916,7 @@ Also read `.bx-dev/<session-id>/context.md` if it exists — this contains the s
 
 Reset logical teammates only after reading state:
 ```bash
-jq '.teammates = {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null} | .lead_session_id = ""' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
+jq '.teammates = {"dev": null, "bug_reviewer": null, "security_reviewer": null, "compliance_reviewer": null, "qa": null, "merger": null, "external_reviewer": null, "external_review_dev": null, "external_plan_reviewer": null, "external_plan_review_dev": null} | .lead_session_id = ""' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp && mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
 ```
 
 ### Step 2: Check persisted branches exist
@@ -1816,6 +1967,64 @@ it as the authoritative completion event: persist the payload, call
 step that payload implies. Do NOT re-spawn the role in that case.
 
 **Decision matrix:**
+- `waiting_for` is `external_plan_reviewer` or
+  `external_plan_review_user` — reconcile a queued compact envelope from the
+  recorded persistent plan reviewer, matching `run_id` and `request_id`. If it
+  remains live, wait again or resend only the exact saved `USER_RESPONSE`; do
+  not respawn it. A wait timeout does not prove unavailability. Only after the
+  runtime reports the recorded id missing, completed, or closed, and after late
+  notification reconciliation finds no terminal report, is it proven
+  unavailable — not merely timed out.
+
+  After that proof, Lead must not open raw findings, assess them, replay a user
+  decision itself, or invoke the provider. Spawn one fresh worker named
+  `bx-dev-external-plan-reviewer` from the same template with
+  `RECOVERY_MODE: ARTIFACT_FIRST`, the same run id, selectors, state path, and artifact directory,
+  the current brief path/digest and HEAD, the recorded provider-session
+  metadata, and Lead's canonical task name. Its first action is recovery
+  bootstrap, not a provider turn: it consumes a complete unused result from the
+  exact durable `intent.json.result_path`; re-emits a saved `AWAITING_USER`
+  envelope or consumes the matching saved `USER_RESPONSE` without a provider
+  call; and verifies/reuses a completed revision artifact without regenerating
+  it. It must not invoke the provider while any such durable work can be
+  consumed or reconciled. It may reuse the same provider session metadata only
+  if/when a future external turn is actually required after artifact recovery.
+  Only an `in_progress` intent without a complete result becomes
+  `uncertain_external_turn`; there is no automatic retry or fallback.
+
+  Capture the new agent id and perform this exact spawn lifecycle transaction
+  before calling `wait_agent`:
+
+  ```bash
+  # EXTERNAL_PLAN_REVIEW_RECOVERY_SPAWN
+  jq --arg id "<new-agent-id>" \
+     --arg task_name "<new-canonical-task-name>" \
+     --arg name "external-plan-reviewer-recovery" \
+     --arg previous_id "<unavailable-agent-id>" '
+    .external_plan_review_run.recovery_previous_agent_id = $previous_id
+    | .teammates.external_plan_reviewer = $name
+    | .codex_agents.external_plan_reviewer = {
+        "agent_id": $id, "task_name": $task_name,
+        "role": "external_plan_reviewer", "status": "running"
+      }
+    | .waiting_for = "external_plan_reviewer"
+  ' .bx-dev/<session-id>/state.json > .bx-dev/<session-id>/state.json.tmp &&
+  mv .bx-dev/<session-id>/state.json.tmp .bx-dev/<session-id>/state.json
+  ```
+
+  Wait on the new recorded id and route its compact envelopes exactly as in
+  **External Plan Review Command**. The recovery reviewer, never Lead,
+  performs raw-finding verification and semantic routing. It reconciles a
+  completed revision by candidate/installed digests and never regenerates it;
+  when the revision is authoritative, it atomically sets both
+  `external_plan_review_run.brief_digest` and `current_task.brief_digest` in the
+  same state transition. Terminal completion or failure returns to the
+  ordinary plan approval pause; no recovery path starts implementation.
+- `waiting_for == ""` and `current_task.status == "awaiting_plan_approval"`
+  — show the persisted Scout Report and accept `go`, corrections, or the exact
+  `external plan review` command. A terminal `external_plan_review_run` is
+  history, not a task gate. A new manual invocation starts a fresh provider
+  session and empty rejection ledger.
 - `waiting_for` is `external_reviewer`, `external_review_user`, or
   `external_review_commit` — first reconcile a queued compact `send_message`
   envelope from the recorded persistent worker. Match its `run_id`,
