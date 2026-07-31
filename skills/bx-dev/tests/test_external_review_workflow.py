@@ -22,12 +22,19 @@ class WorkflowContractTests(unittest.TestCase):
         cls.worker = (
             SKILL / "templates" / "agents" / "bx-dev-external-reviewer.md"
         ).read_text()
+        cls.merger = (
+            SKILL / "templates" / "agents" / "bx-dev-merger.md"
+        ).read_text()
+        cls.session_defaults = json.loads(
+            (SKILL / "config" / "session-defaults.json").read_text()
+        )
 
     def test_required_project_owned_files_exist(self):
         for relative in (
             "scripts/external_review.py",
             "scripts/external_review_digest.py",
             "config/external-review-defaults.json",
+            "config/session-defaults.json",
             "config/kimi-review.md",
             "docs/EXTERNAL-REVIEW.md",
             "templates/agents/bx-dev-external-reviewer.md",
@@ -37,6 +44,85 @@ class WorkflowContractTests(unittest.TestCase):
         combined = self.skill + self.protocol + self.worker
         self.assertNotIn("/.codex/skills/external-review", combined)
         self.assertNotIn("import external_review", combined)
+
+    def test_base_branch_is_configurable_and_persisted_for_all_git_workflows(
+        self,
+    ):
+        self.assertEqual({"base_branch": "main"}, self.session_defaults)
+
+        for text in (
+            "`--base-branch NAME`",
+            "`skill_root` is the absolute directory containing this active bx-dev",
+            "`SKILL.md`, obtained from the loaded skill's metadata at activation.",
+            'session_defaults_path="${skill_root}/config/session-defaults.json"',
+            '"$session_defaults_path"',
+            '--arg base_branch "$base_branch"',
+            'base_branch=$(jq -er \'.base_branch | strings | select(length > 0)\'',
+            'git check-ref-format --branch "$base_branch"',
+            'refs/remotes/origin/${base_branch}',
+            'git checkout -b "$session_branch" "origin/${base_branch}"',
+            '--base "${base_branch}"',
+            'git pull origin "${base_branch}" --ff-only',
+            'git checkout "${base_branch}" && git pull origin "${base_branch}"',
+            'git reset --hard "origin/${base_branch}"',
+            "Recovered session state is missing base_branch; cannot safely resume.",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, self.skill)
+
+        self.assertNotIn(
+            "  config/session-defaults.json) || {",
+            self.skill,
+        )
+        self.assertNotIn("origin/dev", self.skill)
+        self.assertNotIn("--base dev", self.skill)
+        self.assertIn('"target_branch": "<configured-base-branch>"', self.merger)
+
+    def test_initial_state_json_escapes_a_valid_base_branch_with_quotes(self):
+        initialization = re.search(
+            r'(?P<command>SESSION_ID="\$\{session_id:-\$\(date \+%Y%m%d-%H%M%S\)\}"\n'
+            r'.*?^```)',
+            self.skill,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(initialization)
+        command = initialization.group("command").removesuffix("```")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.run(
+                ("bash", "-c", command),
+                cwd=temporary,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "session_id": "test-session",
+                    "session_branch": "adhoc/test",
+                    "base_branch": 'release/"quoted"',
+                    "topic": 'quoted "topic"',
+                    "project": "project",
+                    "mode": "team",
+                    "solo": "false",
+                    "careful": "false",
+                    "no_review": "false",
+                    "plan_approve": "true",
+                    "squash_on_push": "true",
+                    "external_review": "false",
+                    "external_auto_approve": "false",
+                    "external_agent": "codex",
+                    "external_model": "gpt-5.6-sol",
+                    "external_effort": "medium",
+                    "dev_server_url": "",
+                },
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.stderr, "", result.stderr)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            state = json.loads(
+                (Path(temporary) / ".bx-dev" / "test-session" / "state.json").read_text()
+            )
+
+        self.assertEqual('release/"quoted"', state["base_branch"])
+        self.assertEqual('quoted "topic"', state["topic"])
 
     def test_startup_and_command_grammar_and_solo_rejection_are_documented(self):
         for text in (

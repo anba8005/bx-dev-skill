@@ -50,7 +50,7 @@ Return exactly one JSON object:
   "status": "CLEAN",
   "operation": "pr-merge-squash",
   "source_branch": "dev/example",
-  "target_branch": "dev",
+  "target_branch": "<configured-base-branch>",
   "merge_commit_sha": "sha-or-null",
   "baseline_sha": "sha-or-null",
   "stage_a": {
