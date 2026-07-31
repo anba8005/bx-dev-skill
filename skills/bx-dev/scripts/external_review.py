@@ -389,9 +389,14 @@ value. No preface, summary, resolved list, code fence, or trailing narrative.
 
 def parse_findings(markdown: str) -> list[dict[str, str]]:
     text = markdown.strip()
-    if text == "No findings.":
-        return []
     lines = text.splitlines()
+    if lines and lines[-1] == "No findings.":
+        if any(FINDING_HEADING_RE.fullmatch(line) for line in lines[:-1]):
+            raise ReviewError(
+                "MALFORMED_OUTPUT",
+                "findings and terminal No findings. marker are contradictory",
+            )
+        return []
     findings: list[dict[str, str]] = []
     index = 0
     expected_number = 1

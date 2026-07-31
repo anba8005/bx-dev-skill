@@ -356,6 +356,43 @@ else:
         self.assertEqual("F1", result["findings"][0]["id"])
         self.assertFalse(list(result_path.parent.glob("*.tmp")))
 
+    def test_all_fake_providers_accept_terminal_no_findings_marker_after_prose(self):
+        review = (
+            "I reviewed the committed change and found no realistic regression.\n\n"
+            "No findings."
+        )
+        for agent in external_review.AGENTS:
+            with self.subTest(agent=agent):
+                completed, result_path, _ = self.run_adapter(agent, review=review)
+                self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+                self.assertEqual([], json.loads(result_path.read_text())["findings"])
+
+    def test_all_fake_providers_accept_exact_no_findings_marker(self):
+        for agent in external_review.AGENTS:
+            with self.subTest(agent=agent):
+                completed, result_path, _ = self.run_adapter(
+                    agent, review=" \nNo findings.\n"
+                )
+                self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+                self.assertEqual([], json.loads(result_path.read_text())["findings"])
+
+    def test_all_fake_providers_reject_findings_followed_by_no_findings_marker(self):
+        review = (
+            "## F1 [minor] Boundary\n"
+            "Location: app.py:1\n"
+            "Problem: Value two is rejected.\n"
+            "Evidence: two -> validator -> rejection\n"
+            "Recommendation: Accept two.\n\n"
+            "No findings."
+        )
+        for agent in external_review.AGENTS:
+            with self.subTest(agent=agent):
+                completed, result_path, _ = self.run_adapter(agent, review=review)
+                self.assertNotEqual(0, completed.returncode)
+                error = json.loads(result_path.read_text())["error"]
+                self.assertEqual("MALFORMED_OUTPUT", error["code"])
+                self.assertIn("contradictory", error["message"])
+
     def test_completed_artifact_remains_authoritative_after_process_status_is_lost(self):
         completed, result_path, _ = self.run_adapter("claude")
         self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)

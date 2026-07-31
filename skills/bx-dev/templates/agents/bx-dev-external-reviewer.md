@@ -267,7 +267,9 @@ An uninterrupted automatic sequence has at most 10 provider turns. Before turn
 affirmative matching response starts a new sequence and resets the counter.
 Any genuine user pause resets it after a valid response.
 
-Exact `No findings.` converges. Malformed output, provider/adapter failure,
+An output whose final meaningful line is exactly `No findings.` converges,
+including explanatory prose before that marker. Findings plus that terminal
+marker are malformed and fail closed. Provider/adapter failure,
 mutation, stale HEAD, failed/no-op remediation, failed verification, invalid
 commit result, or uncertain turn fails closed without retry/fallback.
 An auto iteration containing no applicable `fix` terminates as

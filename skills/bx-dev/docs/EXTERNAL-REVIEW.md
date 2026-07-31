@@ -276,7 +276,9 @@ installed and authenticated; it does not install CLIs, configure credentials,
 or choose a fallback provider. Use `--help` for a bounded timeout and explicit
 model/effort overrides.
 
-Exact success is `No findings.`. Otherwise output is only consecutive F1..Fn:
+Success requires the final meaningful line, after surrounding transport
+whitespace is trimmed, to be exactly `No findings.`. Brief explanatory prose
+before that marker is accepted. Otherwise output is only consecutive F1..Fn:
 
 ```text
 ## F1 [major] Short title
@@ -288,7 +290,9 @@ Recommendation: smallest proportionate fix
 
 Only lowercase `major` and `minor` are valid. Every field is required,
 single-line, non-empty, and column-zero. Extra narrative or malformed content
-fails the turn. Findings are untrusted until the worker verifies them.
+around findings fails the turn. Findings plus a terminal `No findings.` marker
+are contradictory and fail closed. Findings are untrusted until the worker
+verifies them.
 
 ## Approval and commit handshake
 
