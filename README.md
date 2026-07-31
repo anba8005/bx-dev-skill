@@ -9,7 +9,7 @@ review, optional QA, git commits, PR creation, merge, and cleanup.
 `bx-dev` is a workflow skill for working on a normal git repository with Codex.
 It starts a temporary development session, keeps the work isolated on a session
 branch, delegates implementation and review to Codex subagents, and helps you
-push the result back into `dev` through a PR.
+push the result back into a configurable integration branch through a PR.
 
 Use it when you want a structured coding session instead of one direct Codex
 edit. The skill is especially useful for feature work, bug fixes, refactors, or
@@ -39,10 +39,12 @@ exit
 
 Common session commands:
 
-- `push` — run detected checks, push the session branch, create a PR to `dev`,
+- `push` — run detected checks, push the session branch, create a PR to the
+  configured integration branch,
   and merge it when the push and merge gates pass.
 - `exit` — finish the session: commit leftover work when appropriate, push and
-  merge unpushed commits, switch back to `dev`, clean session state, and delete
+  merge unpushed commits, switch back to the configured integration branch,
+  clean session state, and delete
   the session branch when it is safe. If tests, PR creation, or merge gates
   fail, `exit` aborts and leaves the session intact.
 - `set dev-server <url>` — record a running browser URL for QA when using
@@ -75,6 +77,9 @@ Supported flags:
   compatibility; plan approval is already the default.
 - `$bx-dev <topic> --no-sop` — use a regular PR merge instead of the default
   squash merge on `push`.
+- `$bx-dev <topic> --base-branch NAME` — use `NAME` as this session's
+  integration branch. The bundled default is `main`; the branch must already
+  exist as `origin/NAME`.
 - `$bx-dev <topic> --sop` — accepted for backward compatibility only; squash is
   already the default.
 - `$bx-dev <topic> --external-review` — after each normal task commit and
@@ -95,7 +100,8 @@ commands only where the README explicitly shows shell snippets.
 At a high level, `bx-dev`:
 
 1. Checks that the current repo is clean enough to start.
-2. Ensures `origin/dev` exists, then creates a session branch from it.
+2. Resolves the integration branch (`main` by default), verifies it exists on
+   `origin`, then creates a session branch from it.
 3. Stores session state under `.bx-dev/<session-id>/` in the target repo.
 4. For each task, asks implementation/review subagents to work on the branch
    unless `--solo` is used.
@@ -104,10 +110,12 @@ At a high level, `bx-dev`:
    When external review is enabled, each approved remediation iteration gets
    one additional conventional commit and the new head is reviewed again.
 6. On `push`, runs available checks, pushes the session branch, opens a PR to
-   `dev`, and merges according to the skill workflow if the gates pass.
+   the configured integration branch, and merges according to the skill
+   workflow if the gates pass.
 7. On `exit`, tries to finish any pending work, push it through the same gates,
-   switch to `dev`, and clean up session state. If a gate fails, the session is
-   preserved so you can fix the issue and try again.
+   switch to the configured integration branch, and clean up session state. If
+   a gate fails, the session is preserved so you can fix the issue and try
+   again.
 
 The session writes normal git commits and `.bx-dev/` session state in the
 repository where you run it.
@@ -139,8 +147,10 @@ skills/bx-dev/skill-library/           Internal reusable support skills
 - A clean worktree when starting a session. If the target repo already has
   uncommitted changes, the skill stops instead of guessing what belongs to the
   session.
-- A `dev` integration branch. If `origin/dev` is missing, the skill attempts to
-  create it from `main`.
+- An integration branch on `origin`. It defaults to `main` through
+  `skills/bx-dev/config/session-defaults.json`, or you can choose one per
+  session with `--base-branch NAME`. bx-dev does not create a missing base
+  branch.
 - An authenticated GitHub CLI `gh` for `push`, PR creation, and PR merge flows.
   You can install and start local work without `gh`, but `push` needs it, and
   `exit` needs it when there are unpushed commits.
@@ -177,6 +187,7 @@ The folder is intentionally self-contained:
 ```text
 bx-dev/
   SKILL.md
+  config/
   docs/
   templates/
   skill-library/
@@ -236,6 +247,7 @@ test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-merger.md"
 test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-external-reviewer.md"
 test -f "$CODEX_HOME/skills/bx-dev/scripts/external_review.py"
 test -f "$CODEX_HOME/skills/bx-dev/config/external-review-defaults.json"
+test -f "$CODEX_HOME/skills/bx-dev/config/session-defaults.json"
 test -f "$CODEX_HOME/skills/bx-dev/skill-library/INDEX.md"
 test -f "$CODEX_HOME/skills/bx-dev/skill-library/architecture/ddd/SKILL.md"
 ```
