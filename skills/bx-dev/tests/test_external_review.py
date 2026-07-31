@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import io
 import json
 import os
@@ -77,12 +78,51 @@ class ParsingTests(unittest.TestCase):
             self.request(agent="other"),
             self.request(model="$(touch bad)"),
             self.request(effort="two words"),
+            self.request(review_kind="architecture"),
         ]
         for payload in cases:
             with self.subTest(payload=payload), self.assertRaises(
                 external_review.ReviewError
             ):
                 external_review.parse_request(json.dumps(payload))
+
+    def test_review_kind_defaults_to_code_and_accepts_plan(self):
+        code = external_review.parse_request(json.dumps(self.request()))
+        plan = external_review.parse_request(
+            json.dumps(self.request(review_kind="plan", scout="## Scout Report"))
+        )
+        self.assertEqual("code", code.review_kind)
+        self.assertEqual("plan", plan.review_kind)
+        with self.assertRaisesRegex(external_review.ReviewError, "scout"):
+            external_review.parse_request(
+                json.dumps(self.request(review_kind="plan"))
+            )
+
+    def test_plan_disposition_statuses_are_bounded_and_distinct(self):
+        dispositions = [
+            {
+                "id": f"I1/F{index}",
+                "title": "Already decided",
+                "status": status,
+                "reason": "The task explicitly excludes this scope.",
+            }
+            for index, status in enumerate(
+                ("rejected_by_user", "rejected_by_verifier"), start=1
+            )
+        ]
+        request = external_review.parse_request(
+            json.dumps(
+                self.request(
+                    review_kind="plan",
+                    scout="## Scout Report",
+                    finding_dispositions=dispositions,
+                )
+            )
+        )
+        self.assertEqual(
+            ["rejected_by_user", "rejected_by_verifier"],
+            [item["status"] for item in request.finding_dispositions],
+        )
 
     def test_kimi_effort_is_bounded(self):
         for effort in ("low", "medium", "high", "xhigh", "max"):
@@ -142,15 +182,23 @@ class ParsingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             subprocess.run(("git", "init", "-q"), cwd=root, check=True)
-            subprocess.run(("git", "config", "user.email", "t@example.test"), cwd=root, check=True)
-            subprocess.run(("git", "config", "user.name", "T"), cwd=root, check=True)
+            subprocess.run(
+                ("git", "config", "user.email", "t@example.test"),
+                cwd=root,
+                check=True,
+            )
+            subprocess.run(
+                ("git", "config", "user.name", "T"), cwd=root, check=True
+            )
             (root / "a.txt").write_text("a\n")
             subprocess.run(("git", "add", "a.txt"), cwd=root, check=True)
             subprocess.run(("git", "commit", "-qm", "base"), cwd=root, check=True)
             base = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=root, text=True).strip()
             (root / "a.txt").write_text("b\n")
             subprocess.run(("git", "commit", "-qam", "head"), cwd=root, check=True)
-            head = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=root, text=True).strip()
+            head = subprocess.check_output(
+                ("git", "rev-parse", "HEAD"), cwd=root, text=True
+            ).strip()
             prompt = external_review.build_prompt(request, root, base, head)
         for phrase in (
             "Correctness and task compliance",
@@ -162,6 +210,46 @@ class ParsingTests(unittest.TestCase):
             "## F1 [major]",
         ):
             self.assertIn(phrase, prompt)
+
+    def test_plan_prompt_reviews_scout_not_committed_diff_and_carries_rejections(self):
+        request = external_review.parse_request(
+            json.dumps(
+                self.request(
+                    review_kind="plan",
+                    scout="## Scout Report\n\n### Approach\nChange service.py.",
+                    finding_dispositions=[
+                        {
+                            "id": "I1/F1",
+                            "title": "Add unrelated migration",
+                            "status": "rejected_by_user",
+                            "reason": "Explicitly out of scope.",
+                        },
+                        {
+                            "id": "I1/F2",
+                            "title": "Missing helper",
+                            "status": "rejected_by_verifier",
+                            "reason": "Helper already exists.",
+                        },
+                    ],
+                )
+            )
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(("git", "init", "-q"), cwd=root, check=True)
+            subprocess.run(("git", "config", "user.email", "t@example.test"), cwd=root, check=True)
+            subprocess.run(("git", "config", "user.name", "T"), cwd=root, check=True)
+            (root / "service.py").write_text("VALUE = 1\n")
+            subprocess.run(("git", "add", "service.py"), cwd=root, check=True)
+            subprocess.run(("git", "commit", "-qm", "base"), cwd=root, check=True)
+            head = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=root, text=True).strip()
+            prompt = external_review.build_prompt(request, root, head, head)
+        self.assertIn("# bx-dev external plan review", prompt)
+        self.assertIn("Review the Scout Report, not a code diff", prompt)
+        self.assertIn("rejected_by_user", prompt)
+        self.assertIn("rejected_by_verifier", prompt)
+        self.assertIn("Explicitly out of scope", prompt)
+        self.assertNotIn("## Immutable change set", prompt)
 
 
 class LiveSmokeHarnessTests(unittest.TestCase):
@@ -203,7 +291,7 @@ class AdapterIntegrationTests(unittest.TestCase):
         session = self.root / ".bx-dev" / "s"
         session.mkdir(parents=True)
         (session / "state.json").write_text('{"active":true}\n')
-        (session / "brief.md").write_text("# Scout report\n")
+        (session / "brief.md").write_text("one-file change")
         artifacts = session / "external-review" / "previous-run"
         artifacts.mkdir(parents=True)
         (artifacts / "result.json").write_text('{"status":"ok"}\n')
@@ -219,6 +307,17 @@ if name == "kimi":
     prompt = pathlib.Path(arg[len(marker):]).read_text()
 if os.environ.get("FAKE_MUTATE"):
     pathlib.Path("mutated.txt").write_text("bad")
+if os.environ.get("FAKE_MUTATE_BRIEF"):
+    pathlib.Path(".bx-dev/s/brief.md").write_text("corrupted plan")
+if os.environ.get("FAKE_SYMLINK_BRIEF"):
+    brief = pathlib.Path(".bx-dev/s/brief.md")
+    target = brief.with_name("brief-provider-target.md")
+    target.write_bytes(brief.read_bytes())
+    brief.unlink()
+    brief.symlink_to(target.name)
+if os.environ.get("FAKE_CHMOD_BRIEF"):
+    brief = pathlib.Path(".bx-dev/s/brief.md")
+    brief.chmod(brief.stat().st_mode ^ 0o111)
 pathlib.Path(os.environ["FAKE_CAPTURE"]).write_text(json.dumps({
     "name": name, "args": args, "prompt": prompt,
     "opencode": os.environ.get("OPENCODE_CONFIG_CONTENT"),
@@ -259,7 +358,11 @@ else:
     def git(self, *args):
         return subprocess.check_output(("git", *args), cwd=self.root, text=True)
 
-    def run_adapter(self, agent, *, session_id=None, mutate=False, review=None):
+    def run_adapter(
+        self, agent, *, session_id=None, mutate=False, mutate_brief=False,
+        symlink_brief=False, chmod_brief=False, review=None, review_kind=None,
+        finding_dispositions=None
+    ):
         result_path = self.root / ".bx-dev" / "s" / "external-review" / "r" / "result.json"
         request = {
             "version": 1,
@@ -273,6 +376,10 @@ else:
             "session_id": session_id,
             "result_path": str(result_path),
         }
+        if review_kind is not None:
+            request["review_kind"] = review_kind
+        if finding_dispositions is not None:
+            request["finding_dispositions"] = finding_dispositions
         request_dir = Path(tempfile.mkdtemp(prefix="bx-dev-request-"))
         request_dir.chmod(0o700)
         request_path = request_dir / "request.json"
@@ -288,6 +395,12 @@ else:
         )
         if mutate:
             environment["FAKE_MUTATE"] = "1"
+        if mutate_brief:
+            environment["FAKE_MUTATE_BRIEF"] = "1"
+        if symlink_brief:
+            environment["FAKE_SYMLINK_BRIEF"] = "1"
+        if chmod_brief:
+            environment["FAKE_CHMOD_BRIEF"] = "1"
         if review is not None:
             environment["FAKE_REVIEW"] = review
         completed = subprocess.run(
@@ -315,6 +428,122 @@ else:
                 resumed, _, _ = self.run_adapter(agent, session_id=session_id)
                 self.assertEqual(0, resumed.returncode, resumed.stdout + resumed.stderr)
                 self.assertTrue(json.loads(resumed.stdout)["session"]["resumed"])
+
+    def test_all_four_fake_providers_support_plan_fresh_and_resume(self):
+        for agent in external_review.AGENTS:
+            with self.subTest(agent=agent):
+                fresh, result_path, _ = self.run_adapter(agent, review_kind="plan")
+                self.assertEqual(0, fresh.returncode, fresh.stdout + fresh.stderr)
+                envelope = json.loads(result_path.read_text())
+                self.assertEqual("plan", envelope["review_kind"])
+                capture = json.loads(self.capture.read_text())
+                self.assertIn("# bx-dev external plan review", capture["prompt"])
+                resumed, result_path, _ = self.run_adapter(
+                    agent,
+                    session_id=envelope["session"]["id"],
+                    review_kind="plan",
+                )
+                self.assertEqual(0, resumed.returncode, resumed.stdout + resumed.stderr)
+                self.assertTrue(json.loads(result_path.read_text())["session"]["resumed"])
+
+    def test_second_plan_turn_carries_rejected_disposition_projection(self):
+        fresh, result_path, _ = self.run_adapter("codex", review_kind="plan")
+        self.assertEqual(0, fresh.returncode, fresh.stdout + fresh.stderr)
+        first_result = json.loads(result_path.read_text())
+        session_id = first_result["session"]["id"]
+        self.assertEqual(
+            hashlib.sha256(b"one-file change").hexdigest(),
+            first_result["plan_sha256"],
+        )
+        disposition = {
+            "id": "I1/F1",
+            "title": "Unrelated migration",
+            "status": "rejected_by_user",
+            "reason": "The task explicitly excludes migrations.",
+        }
+
+        resumed, _, _ = self.run_adapter(
+            "codex",
+            session_id=session_id,
+            review_kind="plan",
+            finding_dispositions=[disposition],
+        )
+
+        self.assertEqual(0, resumed.returncode, resumed.stdout + resumed.stderr)
+        prompt = json.loads(self.capture.read_text())["prompt"]
+        self.assertIn(
+            "- I1/F1 [rejected_by_user] Unrelated migration: "
+            "The task explicitly excludes migrations.",
+            prompt,
+        )
+
+    def test_plan_mode_retains_mutation_guard(self):
+        completed, result_path, _ = self.run_adapter(
+            "codex", review_kind="plan", mutate=True
+        )
+        self.assertNotEqual(0, completed.returncode)
+        self.assertEqual(
+            "WORKTREE_MUTATED",
+            json.loads(result_path.read_text())["error"]["code"],
+        )
+
+    def test_plan_mode_restores_brief_mutated_by_provider_before_accepting_result(self):
+        brief = self.root / ".bx-dev" / "s" / "brief.md"
+        original = brief.read_bytes()
+
+        completed, result_path, _ = self.run_adapter(
+            "codex", review_kind="plan", mutate_brief=True
+        )
+
+        self.assertNotEqual(0, completed.returncode)
+        artifact = json.loads(result_path.read_text())
+        self.assertEqual("WORKTREE_MUTATED", artifact["error"]["code"])
+        self.assertIn("brief.md", artifact["error"]["message"])
+        self.assertEqual(original, brief.read_bytes())
+
+    def test_plan_mode_restores_same_content_symlink_replacement(self):
+        brief = self.root / ".bx-dev" / "s" / "brief.md"
+        original = brief.read_bytes()
+        original_mode = stat.S_IMODE(brief.stat().st_mode)
+
+        completed, result_path, _ = self.run_adapter(
+            "codex", review_kind="plan", symlink_brief=True
+        )
+
+        self.assertNotEqual(0, completed.returncode)
+        self.assertEqual(
+            "WORKTREE_MUTATED", json.loads(result_path.read_text())["error"]["code"]
+        )
+        self.assertFalse(brief.is_symlink())
+        self.assertTrue(stat.S_ISREG(brief.stat(follow_symlinks=False).st_mode))
+        self.assertEqual(original_mode, stat.S_IMODE(brief.stat().st_mode))
+        self.assertEqual(original, brief.read_bytes())
+
+    def test_plan_mode_restores_mode_only_mutation(self):
+        brief = self.root / ".bx-dev" / "s" / "brief.md"
+        original = brief.read_bytes()
+        original_mode = stat.S_IMODE(brief.stat().st_mode)
+
+        completed, result_path, _ = self.run_adapter(
+            "codex", review_kind="plan", chmod_brief=True
+        )
+
+        self.assertNotEqual(0, completed.returncode)
+        self.assertEqual(
+            "WORKTREE_MUTATED", json.loads(result_path.read_text())["error"]["code"]
+        )
+        self.assertTrue(stat.S_ISREG(brief.stat(follow_symlinks=False).st_mode))
+        self.assertEqual(original_mode, stat.S_IMODE(brief.stat().st_mode))
+        self.assertEqual(original, brief.read_bytes())
+
+    def test_omitted_review_kind_remains_code_mode(self):
+        completed, result_path, _ = self.run_adapter("codex")
+        self.assertEqual(0, completed.returncode)
+        self.assertEqual("code", json.loads(result_path.read_text())["review_kind"])
+        self.assertIn(
+            "# bx-dev external code review",
+            json.loads(self.capture.read_text())["prompt"],
+        )
 
     def test_prompt_transport_and_provider_read_only_controls(self):
         expectations = {

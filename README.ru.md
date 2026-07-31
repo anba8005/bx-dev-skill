@@ -49,6 +49,10 @@ exit
   слиянием падают, `exit` прерывается и оставляет сессию нетронутой.
 - `set dev-server <url>` — сохраняет URL запущенного браузерного приложения для
   QA при использовании `--careful`. Сервер эта команда не запускает.
+- `external plan review [--agent ...] [--model ...] [--effort ...]
+  [--auto-approve]` — на паузе подтверждения Scout Report запускает одно внешнее
+  ревью плана с циклом исправлений. Auto-approve применяет только проверенные
+  правки плана; для начала реализации всё равно требуется отдельный `go`.
 - `external review [--agent ...] [--model ...] [--effort ...]
   [--auto-approve]` — запускает опциональное внешнее ревью текущей или последней
   завершённой задачи, даже если сессия была запущена без этого флага.
@@ -179,6 +183,15 @@ provider session; skip и cancel не принимают options. On-demand ко
 `--auto-approve`. При смене `--agent` пропущенные model/effort берутся из
 встроенных defaults нового CLI, а не из конфигурации предыдущего CLI.
 
+Те же установленные CLI поддерживают одноразовый `external plan review` на
+обычной паузе подтверждения Scout Report в team mode. У команды нет стартового
+флага, и она не включает ревью следующих планов. Одобренные findings создают
+полную новую версию Scout Report, которая повторно проверяется в той же provider
+session. Отклонения пользователя и внутреннего verifier-а передаются в
+последующие turns этого запуска, чтобы finding не повторялся без новых оснований.
+При ошибке сохраняется последний валидный план, а реализация всегда ждёт явного
+`go`.
+
 Обычные тесты никогда не вызывают provider. Для явного, потенциально платного
 end-to-end smoke-теста одного установленного и аутентифицированного CLI
 запустите:
@@ -263,8 +276,10 @@ test -f "$CODEX_HOME/skills/bx-dev/SKILL.md"
 test -f "$CODEX_HOME/skills/bx-dev/docs/CODEX-ORCHESTRATION.md"
 test -f "$CODEX_HOME/skills/bx-dev/docs/MERGE-PROTOCOL.md"
 test -f "$CODEX_HOME/skills/bx-dev/docs/EXTERNAL-REVIEW.md"
+test -f "$CODEX_HOME/skills/bx-dev/docs/EXTERNAL-PLAN-REVIEW.md"
 test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-merger.md"
 test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-external-reviewer.md"
+test -f "$CODEX_HOME/skills/bx-dev/templates/agents/bx-dev-external-plan-reviewer.md"
 test -f "$CODEX_HOME/skills/bx-dev/scripts/external_review.py"
 test -f "$CODEX_HOME/skills/bx-dev/config/external-review-defaults.json"
 test -f "$CODEX_HOME/skills/bx-dev/config/session-defaults.json"
@@ -309,9 +324,8 @@ Support skills в `bx-dev/skill-library/` — это встроенные спр
 где-то еще.
 
 Большинство ролевых промптов `bx-dev` находятся прямо в
-`skills/bx-dev/SKILL.md`. Единственный дополнительный шаблон промпта для
-субагента:
-`skills/bx-dev/templates/agents/bx-dev-merger.md`.
+`skills/bx-dev/SKILL.md`. В `skills/bx-dev/templates/agents/` находятся
+встроенные шаблоны для Merger, внешнего code reviewer и внешнего plan reviewer.
 
 ## Библиотека skills
 
